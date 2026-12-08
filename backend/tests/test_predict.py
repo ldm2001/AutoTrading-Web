@@ -257,7 +257,7 @@ class FeatTest(unittest.TestCase):
         self.assertTrue(np.isfinite(out.to_numpy()).all())
         self.assertLess(out.loc[df.index[34], "vol"], 0)
 
-    # 2-1 — 남은 입력에 NaN·inf가 있으면 조용히 0으로 바꾸지 않고 ValueError (종가 결측, 고가 0)
+    # 2-1 — 남은 입력에 NaN·inf가 있으면 조용히 0으로 바꾸지 않고 ValueError (종가 결측, 정상일 고가 0)
     def testnan(self):
         import numpy as np
 
@@ -268,6 +268,34 @@ class FeatTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     predict_module.features(df)
 
+    # KRX 거래정지일(Volume=0, O=H=L=0, Close>0)은 평탄봉으로 안전 보정, 14일 무변동 RSI는 중립(0.0)
+    def testhalt(self):
+        import numpy as np
+        import pandas as pd
+
+        df = frame(60)
+        for col in ("Open", "High", "Low", "Volume"):
+            df.iloc[40, df.columns.get_loc(col)] = 0.0
+        out = predict_module.features(df)
+        self.assertTrue(np.isfinite(out.to_numpy()).all())
+        self.assertEqual(out.loc[df.index[40], "range"], 0.0)
+        self.assertEqual(out.loc[df.index[40], "body"], 0.0)
+        # 14일 무변동 보합 구간 → RSI 중립 50 (피처값 0.0)
+        flat = pd.DataFrame({
+            "Open": [100.0] * 40, "High": [100.0] * 40, "Low": [100.0] * 40,
+            "Close": [100.0] * 40, "Volume": [1000.0] * 40,
+        }, index=pd.bdate_range("2026-01-01", periods=40))
+        fout = predict_module.features(flat)
+        self.assertEqual(fout["rsi"].iloc[-1], 0.0)
+
+    # 극단값 z-score 클리핑 (±SPEC["clip"])
+    def testclip(self):
+        import numpy as np
+
+        stats = {"mu": np.zeros(3), "sd": np.ones(3), "ysd": np.ones(5)}
+        clipped = predict_module.zscore(np.array([[-100.0, 0.5, 100.0]]), stats)
+        np.testing.assert_allclose(clipped, [[-predict_module.SPEC["clip"], 0.5, predict_module.SPEC["clip"]]])
+
 class SettledTest(unittest.TestCase):
     # 고정 시각/개장 여부로 settled 실행
     def settledcase(self, dates, now, open_day):
@@ -275,8 +303,8 @@ class SettledTest(unittest.TestCase):
 
         class ClockStub:
             @classmethod
-            def now(cls):
-                return now
+            def now(cls, tz=None):
+                return now.astimezone(tz) if (tz is not None and now.tzinfo is not None) else now
 
         df = pd.DataFrame(
             {"Close": [float(i) for i in range(len(dates))]},
@@ -286,6 +314,16 @@ class SettledTest(unittest.TestCase):
         with mock.patch.object(predict_module, "datetime", ClockStub), \
              mock.patch.object(predict_module, "mkt", lambda d=None: open_day):
             return p.settled(df, "005930")
+
+    # UTC 07:00 (= KST 16:00 장 마감 후) 에는 당일 확정봉을 유지 (컨테이너 UTC 버그 회귀)
+    def testutc(self):
+        from datetime import timezone
+        out = self.settledcase(
+            ["2026-07-13", "2026-07-14"],
+            datetime(2026, 7, 14, 7, 0, tzinfo=timezone.utc), open_day=True,
+        )
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out.index[-1].date(), datetime(2026, 7, 14).date())
 
     # 장중에는 형성 중인 당일봉 제거
     def testintraday(self):
@@ -335,7 +373,7 @@ class SettledTest(unittest.TestCase):
 
         class ClockStub:
             @classmethod
-            def now(cls):
+            def now(cls, tz=None):
                 return datetime(2026, 7, 14, 10, 0)
 
         p = predrig()
@@ -375,8 +413,8 @@ def mutant(df):
 def clock(now: datetime):
     class ClockStub:
         @classmethod
-        def now(cls):
-            return now
+        def now(cls, tz=None):
+            return now.astimezone(tz) if (tz is not None and now.tzinfo is not None) else now
 
     return ClockStub
 
@@ -428,7 +466,7 @@ class TtlTest(unittest.TestCase):
                 with mock.patch.object(predict_module, "datetime", clock(now)):
                     asyncio.run(p.forecast("005930"))
                 p._executor.shutdown(wait=True)
-                self.assertEqual(memos, [("pred:v4:005930", want)])
+                self.assertEqual(memos, [(f"pred:v5:per:{predict_module.VERSION}:005930", want)])
 
 # S-07 — 캐시 키 버전: 옛 형식(pred:{code}, pred:v2:{code} = OHLC·accuracy_pct, pred:v3:{code} = source·validated 없음)은 읽지 않고, cached()와 forecast()가 같은 키를 씀
 class KeyTest(unittest.TestCase):
@@ -515,17 +553,17 @@ class HistoryTest(unittest.TestCase):
                 self.p.training("005930", epochs=1)
 
 # training() 출력 (frame(220), 005930, 에폭 2) — 모델·전처리를 바꾸는 단계에서 이유를 적고 다시 기록
-# 2단계에서 다시 기록: 피처·타깃(누적 로그수익률)·모델·출력 형식이 바뀜 (1단계 값은 OHLC·accuracy_pct 형식)
+# REVISION 2에서 다시 기록: 13개 피처(ret5·gap·clv·sigma20·ret_z·pos20 추가), z-score 클리핑, Pre-LN + √d_model PE 스케일 + last+attn 헤드, 코사인 LR·가중 Huber
 _SNAP = {
     "base_close": 34859,
     "base_date": "2026-11-20",
-    "metrics": {"mae": 3.2764, "mae_zero": 3.3151, "skill": 0.0117, "n_val": 26},
+    "metrics": {"mae": 3.6067, "mae_zero": 3.3151, "skill": -0.088, "n_val": 26},
     "predictions": [
-        {"date": "2026-11-23", "close": 35004, "change_pct": 0.42},
-        {"date": "2026-11-24", "close": 34550, "change_pct": -0.89},
-        {"date": "2026-11-25", "close": 34715, "change_pct": -0.41},
-        {"date": "2026-11-26", "close": 34532, "change_pct": -0.94},
-        {"date": "2026-11-27", "close": 34507, "change_pct": -1.01},
+        {"date": "2026-11-23", "close": 34877, "change_pct": 0.05},
+        {"date": "2026-11-24", "close": 35271, "change_pct": 1.18},
+        {"date": "2026-11-25", "close": 34722, "change_pct": -0.39},
+        {"date": "2026-11-26", "close": 34154, "change_pct": -2.02},
+        {"date": "2026-11-27", "close": 34661, "change_pct": -0.57},
     ],
 }
 
@@ -660,7 +698,7 @@ class PurgeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             predict_module.holdout(34, 5)
 
-# 2-2 — 타깃: 윈도우 마지막 종가 대비 1~5일 뒤 종가의 누적 로그수익률(5차원), 입력은 끝 행까지 20행
+# 2-2 — 타깃: 윈도우 마지막 종가 대비 1~5일 뒤 종가의 누적 로그수익률(5차원), 입력은 끝 행까지 20행 × 13피처
 class WindowTest(unittest.TestCase):
     def testtarget(self):
         import numpy as np
@@ -668,12 +706,25 @@ class WindowTest(unittest.TestCase):
         df = frame(60)
         feats = predict_module.features(df)
         X, y, ends = predict_module.windows(feats, df["Close"], 20, 5)
-        self.assertEqual((X.shape, y.shape, len(ends)), ((16, 20, 7), (16, 5), 16))
+        self.assertEqual((X.shape, y.shape, len(ends)), ((16, 20, len(predict_module.FEATURES)), (16, 5), 16))
         c = df["Close"].to_numpy()[20:]
         for i in (0, 7, 15):
             e = ends[i]
             np.testing.assert_allclose(X[i], feats.to_numpy()[e - 19: e + 1])
             np.testing.assert_allclose(y[i], np.log(c[e + 1: e + 6] / c[e]))
+
+    # 장기 거래정지(30일 이상 공백)를 걸친 타깃 윈도우는 학습 표본에서 제외
+    def testgapfilter(self):
+        import pandas as pd
+
+        df = frame(80)
+        # 중간 25영업일(약 35달력일) 공백 삽입
+        gapped = pd.concat([df.iloc[:45], df.iloc[70:]])
+        feats = predict_module.features(gapped)
+        _, _, ends = predict_module.windows(feats, gapped["Close"], 20, 5)
+        for e in ends:
+            span_days = (feats.index[e + 5] - feats.index[e]).days
+            self.assertLessEqual(span_days, predict_module._MAX_SPAN_DAYS)
 
 # 2-2 — 검증 손실은 샘플 수로 가중한 평균 (배치 평균의 평균이 아님, M-09)
 class LossTest(unittest.TestCase):
@@ -748,34 +799,49 @@ class RefitTest(unittest.TestCase):
         self.assertEqual([d["close"] for d in flat["predictions"]], [flat["base_close"]] * 5)
         self.assertEqual([d["change_pct"] for d in flat["predictions"]], [0.0] * 5)
 
-# 2-3 — 설정 고정 (지시서 표): 작은 Transformer·시간축 평균 풀링·Huber·AdamW·배치 32
+# REVISION 2 설정 고정 — Pre-LN Transformer · √d_model PE 스케일 · last+attn 풀링 · 클리핑 · AdamW · 가중 Huber
 class ConfigTest(unittest.TestCase):
-    # 표의 값 그대로 (일봉 조회 365일은 raw() 그대로)
+    # 사양 표 값 검증
     def testspec(self):
         self.assertEqual(predict_module.SPEC, {
-            "seq": 20, "horizon": 5, "d_model": 32, "nhead": 4, "layers": 2, "ff": 128, "dropout": 0.1,
+            "seq": 20, "horizon": 5, "d_model": 32, "nhead": 4, "layers": 2, "ff": 128, "dropout": 0.15,
             "lr": 1e-3, "decay": 1e-2, "batch": 32, "epochs": 60, "patience": 8, "val": 0.15, "valmin": 20,
+            "clip": 5.0, "grad_clip": 1.0,
         })
 
-    # d_model 32 · 헤드 4 · 2층 · FFN 128 · dropout 0.1, Flatten 없이 시간축 평균 → Linear(32→5)
+    # d_model 32 · 헤드 4 · 2층(Pre-LN) · FFN 128 · dropout 0.15, Flatten 없이 [last, attn_pool] → Linear(64→5)
     def testmodel(self):
+        import math
         import torch
 
-        m = predict_module.StockTransformer(7, 5, 20)
+        nfeat = len(predict_module.FEATURES)
+        m = predict_module.StockTransformer(nfeat, 5, 20)
         layers = m.transformer_encoder.layers
         self.assertEqual(m.embedding.out_features, 32)
         self.assertEqual(len(layers), 2)
+        self.assertTrue(layers[0].norm_first)
         self.assertEqual(layers[0].self_attn.num_heads, 4)
         self.assertEqual(layers[0].linear1.out_features, 128)
-        self.assertAlmostEqual(layers[0].dropout.p, 0.1)
+        self.assertAlmostEqual(layers[0].dropout.p, 0.15)
         self.assertFalse(any(isinstance(x, torch.nn.Flatten) for x in m.modules()))
         self.assertIsInstance(m.fc, torch.nn.Linear)
-        self.assertEqual((m.fc.in_features, m.fc.out_features), (32, 5))
+        self.assertEqual((m.fc.in_features, m.fc.out_features), (64, 5))
         m.eval()
-        x = torch.randn(3, 20, 7)
+        x = torch.randn(3, 20, nfeat)
         with torch.no_grad():
-            h = m.positional_encoding(m.embedding(x).permute(1, 0, 2)).permute(1, 0, 2)
-            torch.testing.assert_close(m(x), m.fc(m.transformer_encoder(h).mean(dim=1)))
+            h = m.positional_encoding((m.embedding(x) * math.sqrt(32)).permute(1, 0, 2)).permute(1, 0, 2)
+            h = m.norm(m.transformer_encoder(h))
+            w = torch.softmax(m.attn_pool(h), dim=1)
+            want = m.fc(torch.cat([h[:, -1, :], (h * w).sum(dim=1)], dim=-1))
+            torch.testing.assert_close(m(x), want)
+
+    # 지연 프록시 — 생성만으로는 Predictor/TTLCache를 만들지 않음 (오프라인 CLI 임포트 사이드 이펙트 차단)
+    def testlazyproxy(self):
+        with mock.patch.object(predict_module, "Predictor") as spy:
+            proxy = predict_module._LazyPredictor()
+            self.assertEqual(spy.call_count, 0)
+            _ = proxy.bundle
+            self.assertEqual(spy.call_count, 1)
 
     # core()는 AdamW(lr 1e-3, weight_decay 1e-2)·HuberLoss·배치 32로 학습
     def testoptim(self):
@@ -967,6 +1033,34 @@ class TimeboxTest(unittest.TestCase):
         with mock.patch.dict(sys.modules, self.suppliers(self.stall(blocked=()))):
             out = self.p.raw("005930", wait=2)
         self.assertEqual((len(out), self.yahoo), (220, []))
+
+    # YFinance 폴백: end에 +1일(exclusive 보정) 전달 + tz-aware 인덱스 tz-naive 정규화
+    def testyfinance(self):
+        import pandas as pd
+
+        seen_end: list[str] = []
+        tz_df = frame(220)
+        tz_df.index = tz_df.index.tz_localize("Asia/Seoul")
+
+        class Ticker:
+            def __init__(self, ticker):
+                self.ticker = ticker
+
+            def history(self, **kw):
+                seen_end.append(kw.get("end", ""))
+                return tz_df if self.ticker.endswith(".KS") else pd.DataFrame()
+
+        def broken(*a, **k):
+            raise RuntimeError("FDR down")
+
+        with mock.patch.dict(sys.modules, {
+            "FinanceDataReader": types.SimpleNamespace(DataReader=broken),
+            "yfinance": types.SimpleNamespace(Ticker=Ticker),
+        }), mock.patch.object(predict_module, "datetime", clock(datetime(2026, 11, 20, 16, 0))):
+            out = self.p.raw("005930", wait=2)
+        self.assertEqual(seen_end, ["2026-11-21"])
+        self.assertIsNone(out.index.tz)
+        self.assertEqual(len(out), 220)
 
     # 하나뿐인 학습 스레드가 묶이지 않음 — 막힌 조회로 첫 예측이 한도(_FDR_WAIT) 뒤 실패하면 같은 executor의 다음 예측이 바로 진행
     def testexecutor(self):

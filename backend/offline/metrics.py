@@ -1,6 +1,7 @@
-# 오프라인 지표 — 수익률 MAE·skill, 부호 적중률(비교 기준 2개), 날짜별 rank IC, Direction 구간표, 사전 등록 판정
+# 오프라인 지표 — 수익률 MAE·skill, 부호 적중률(비교 기준 2개), 날짜별 rank IC(HAC 보정), Direction 구간표, 사전 등록 판정
 import math
 
+import numpy as np
 import pandas as pd
 
 from offline.rules import BUCKET_MIN_N, HIT_ABS_PCT, IC_MIN_NAMES, IC_T_MIN, SKILL_MIN
@@ -9,6 +10,8 @@ from offline.rules import BUCKET_MIN_N, HIT_ABS_PCT, IC_MIN_NAMES, IC_T_MIN, SKI
 BUCKETS = (-10, -5, 0, 5, 10)
 # 적중률 95% 구간의 z
 _Z = 1.96
+# 적중률 판정 최소 표본 수 (소표본 우연 통과 방지)
+HIT_MIN_N = 20
 
 
 # 채점 가능한 행 — 예측·실제 5일 수익률이 모두 있는 것
@@ -63,6 +66,29 @@ def hits(table: list[dict], threshold: float = HIT_ABS_PCT) -> dict:
             "model": rate(model, n), "up": rate(up, n), "momentum": rate(mom, n)}
 
 
+# Newey-West(HAC) 자기상관 보정 t-통계량 — 국면 군집에 의한 IC t-값 과대추정 완화
+def hact(vals: pd.Series, max_lag: int = 2) -> float | None:
+    n = len(vals)
+    if n < 2:
+        return None
+    x = vals.to_numpy(dtype=float)
+    mean = float(x.mean())
+    u = x - mean
+    sample_var = float(np.dot(u, u) / (n - 1))
+    if sample_var <= 0:
+        return None
+    gamma0 = float(np.dot(u, u) / n)
+    lags = min(max_lag, n - 1) if n >= 3 else 0
+    long_run = gamma0
+    for k in range(1, lags + 1):
+        weight = 1.0 - k / (lags + 1)
+        cov = float(np.dot(u[k:], u[:-k]) / n)
+        long_run += 2.0 * weight * cov
+    # 소표본에서 음수/과소 분산이 나오면 일반 표본 분산으로 보수적 하한 적용
+    adj_var = max(long_run * (n / (n - 1)), sample_var * 0.5)
+    return mean / math.sqrt(adj_var / n)
+
+
 # 날짜별 횡단 Spearman rank IC — 순위(평균 순위) 뒤 피어슨 상관, 종목 수 미달·순위 상수 날짜는 제외
 def ic(table: list[dict], min_names: int = IC_MIN_NAMES) -> dict:
     rs = pairs(table)
@@ -85,7 +111,8 @@ def ic(table: list[dict], min_names: int = IC_MIN_NAMES) -> dict:
     mean = float(vals.mean()) if n else None
     std = float(vals.std(ddof=1)) if n >= 2 else None
     t = mean / (std / math.sqrt(n)) if n >= 2 and std and std > 0 else None
-    return {"dates": n, "mean": mean, "std": std, "t": t, "min_names": min_names,
+    t_hac = hact(vals) if t is not None else None
+    return {"dates": n, "mean": mean, "std": std, "t": t, "t_hac": t_hac, "min_names": min_names,
             "excluded": len(excluded), "series": series, "excluded_dates": excluded}
 
 
@@ -110,7 +137,7 @@ def judgment(st: dict, *, overlap: bool = False) -> dict:
     checks: dict[str, bool] = {}
     notes: dict[str, str] = {}
 
-    t = st["ic"]["t"]
+    t = st["ic"].get("t_hac") if "t_hac" in st["ic"] else st["ic"]["t"]
     checks["ic"] = t is not None and t >= IC_T_MIN
     notes["ic"] = (f"판정 불가: 유효 날짜 {st['ic']['dates']}개 (날짜당 {IC_MIN_NAMES}종목 이상, 2개 이상·분산 > 0 필요)"
                    if t is None else f"t={t:.2f} (기준 ≥ {IC_T_MIN})")
@@ -121,9 +148,13 @@ def judgment(st: dict, *, overlap: bool = False) -> dict:
 
     h = st["hits"]
     m, up, mom = h["model"]["rate"], h["up"]["rate"], h["momentum"]["rate"]
-    checks["hit"] = h["n"] > 0 and m is not None and m > up and m > mom
-    notes["hit"] = ("판정 불가: |예측| > 1% 표본 없음" if h["n"] == 0
-                    else f"모델 {m:.3f} / 항상 상승 {up:.3f} / 5일 모멘텀 {mom:.3f} (n={h['n']})")
+    checks["hit"] = h["n"] >= HIT_MIN_N and m is not None and m > up and m > mom
+    if h["n"] == 0:
+        notes["hit"] = "판정 불가: |예측| > 1% 표본 없음"
+    elif h["n"] < HIT_MIN_N:
+        notes["hit"] = f"판정 불가: |예측| > 1% 표본 부족 ({h['n']} < {HIT_MIN_N})"
+    else:
+        notes["hit"] = f"모델 {m:.3f} / 항상 상승 {up:.3f} / 5일 모멘텀 {mom:.3f} (n={h['n']})"
 
     qual = [b for b in st["buckets"] if b["n"] >= BUCKET_MIN_N]
     rising = len(qual) >= 2 and all(a["mean_ret"] < b["mean_ret"] for a, b in zip(qual, qual[1:]))

@@ -5,7 +5,7 @@ import logging
 from fastapi import APIRouter, HTTPException
 from config import settings
 from service.kis import kis
-from service.trading.strategy import verdict
+from service.trading.strategy import predgate, verdict
 from service.ai.predict import forecast, predictor
 from service.market.stock_universe import ALL_STOCKS, CODES, NAMES, search
 
@@ -47,8 +47,8 @@ def cacheview(entry):
         return None
     return entry[1]
 
-# 예측 결과를 추천 요약으로 변환 — 등락률은 예측 기준가(확정 일봉 마지막 종가) 대비
-def brief(current_price: int, pred: dict | None) -> dict | None:
+# 예측 결과를 추천 요약으로 변환 — 등락률은 예측 기준가(확정 일봉 마지막 종가) 대비, 출처·검증·점수 반영 여부 포함
+def brief(current_price: int, pred: dict | None, *, applied: bool = False) -> dict | None:
     if not pred:
         return None
     preds = pred.get("predictions", [])
@@ -65,6 +65,9 @@ def brief(current_price: int, pred: dict | None) -> dict | None:
         "trend": "상승" if change_pct > 1 else ("하락" if change_pct < -1 else "보합"),
         "base_close": base,
         "base_date": pred.get("base_date"),
+        "source": pred.get("source", "per_symbol"),
+        "validated": pred.get("validated") is True,
+        "applied": bool(applied),
     }
 
 # 추천 응답 형식 통일 — loading·refreshing은 프런트(recommend.ts)가 읽는 이름 (refreshing이면 5초 뒤 재조회)
@@ -183,11 +186,13 @@ async def stage2(candidates: list[dict], generation: int) -> None:
                     if settings.use_prediction:
                         pred  = await forecast(code)
                         result = await verdict(code, prediction=pred, fast=False)
+                        applied = pred is not None and not predgate(pred)
                     else:
                         # 플래그 꺼짐 — 학습 없이 보강, 캐시 예측은 배지 표시 전용
                         pred  = predictor.cached(code)
                         result = await verdict(code, prediction=None, fast=False)
-                    item["prediction"] = brief(result["price"], pred)
+                        applied = False
+                    item["prediction"] = brief(result["price"], pred, applied=applied)
                     item["score"]   = result["score"]
                     item["signal"]  = result["signal"]
                     item["summary"] = result["summary"]

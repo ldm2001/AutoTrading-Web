@@ -121,11 +121,25 @@ class IcTest(unittest.TestCase):
         std = math.sqrt(sum((v - mean) ** 2 for v in vals) / 2)
         self.assertAlmostEqual(out["t"], mean / (std / math.sqrt(3)))
 
-    # 날짜가 1개뿐이면 t 없음 (판정 불가)
+    # 날짜가 1개뿐이면 t·t_hac 없음 (판정 불가)
     def testsingle(self):
         out = ic(day("a", 12, lambda k: k))
         self.assertEqual(out["dates"], 1)
         self.assertIsNone(out["t"])
+        self.assertIsNone(out["t_hac"])
+
+    # 양의 자기상관(국면 군집) 시 Newey-West HAC t-통계량은 일반 t보다 보수적으로 작아짐
+    def testhac(self):
+        # 앞 6일은 높은 양의 IC, 뒤 6일은 낮은 양의 IC (양의 자기상관)
+        rows = []
+        for idx in range(6):
+            rows += day(f"2025-06-{idx + 1:02d}", 10, lambda k: k)
+        for idx in range(6):
+            rows += day(f"2025-07-{idx + 1:02d}", 10, lambda k: [2, 1, 4, 3, 6, 5, 8, 7, 10, 9][k - 1])
+        out = ic(rows)
+        self.assertIsNotNone(out["t"])
+        self.assertIsNotNone(out["t_hac"])
+        self.assertLess(out["t_hac"], out["t"])
 
 
 # Direction 구간(−10, −5, 0, +5, +10)별 실제 5일 수익률 평균과 건수
@@ -197,6 +211,15 @@ class JudgmentTest(unittest.TestCase):
         out = judgment(self.board(), overlap=True)
         self.assertFalse(out["pass"])
         self.assertEqual(out["message"], "Direction 효과 0 고정")
+
+    # |예측| > 1% 표본이 HIT_MIN_N(20) 미만이면 소표본 우연 통과 차단
+    def testsmallhit(self):
+        board = self.board()
+        board["hits"]["n"] = 10
+        out = judgment(board)
+        self.assertFalse(out["pass"])
+        self.assertFalse(out["checks"]["hit"])
+        self.assertIn("표본 부족", out["notes"]["hit"])
 
 
 if __name__ == "__main__":

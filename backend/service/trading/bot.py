@@ -51,6 +51,8 @@ class Bot:
         self._sell_next: datetime.datetime | None = None
         # 휴장일 미등록 경보를 마지막으로 검사한 날 — 재기동해도 같은 날 중복 경보 없음
         self._cal_day: datetime.date | None = None
+        # 예측 프리워밍을 마지막으로 예약한 날 — 장 시작 전 하루 1회
+        self._warm_day: datetime.date | None = None
 
     # 보유 포지션 상태 (PositionBook 위임 — 공개/테스트 호환)
     @property
@@ -94,6 +96,7 @@ class Bot:
             logger.warning("Untracked holdings check failed: %s", e)
 
         await self.calendar(datetime.date.today())
+        self.warmpred(datetime.date.today())
 
         await self.queue.boot()
 
@@ -199,6 +202,19 @@ class Bot:
                 await self.msg(f"[휴장일 미등록] {listed} KRX 휴장일 테이블이 없습니다. 주말만 휴장으로 판정합니다")
         except Exception as e:
             logger.warning("Holiday table alert failed: %s", e)
+
+    # 장 시작 전 워치리스트 예측 프리워밍 — use_prediction=True일 때 하루 1회 비동기 예약 (첫 스캔 캐시 미스 방지)
+    def warmpred(self, today: datetime.date) -> None:
+        if not settings.use_prediction or today == self._warm_day:
+            return
+        self._warm_day = today
+        try:
+            from service.ai.predict import predictor
+            for sym in self.scan():
+                if predictor.cached(sym) is None:
+                    predictor.warmup(sym)
+        except Exception as e:
+            logger.warning("Prediction pre-warm failed: %s", e)
 
     # 장중 여부 (개장일 09:05~15:15) — KST 명시는 Phase 2에서
     def hours(self) -> bool:
@@ -346,6 +362,9 @@ class Bot:
                 if not mkt(now.date()):
                     await self.msg("주말/휴장일이므로 프로그램을 종료합니다.")
                     break
+
+                # 개장일 첫 루프에서 워치리스트 예측 프리워밍 (09:05 전 기동 시 첫 스캔 캐시 적중)
+                self.warmpred(now.date())
 
                 # 09:05 ~ 15:15
                 if t_start < now < t_sell:

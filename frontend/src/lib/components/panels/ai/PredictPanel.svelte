@@ -20,6 +20,18 @@
 	const baseDate = $derived($prediction?.base_date ?? '');
 	// 0% 예측 대비 개선율 — 0 이하면 기준선(변화 없음 예측)보다 나쁨
 	const skill = $derived(skillnote($prediction?.metrics?.skill));
+	// 모델 출처·검증 배지 — 미검증·즉석 학습 결과를 실전 검증 모델과 명확히 구분
+	const sourceBadge = $derived.by(() => {
+		const p = $prediction;
+		if (!p) return null;
+		if (p.source === 'pooled' && p.validated === true) {
+			return { text: '공용 검증 모델', verified: true };
+		}
+		if (p.source === 'pooled') {
+			return { text: '공용 모델 · 미검증 (매매 미반영)', verified: false };
+		}
+		return { text: '종목별 즉석 학습 · 참고용 (매매 미반영)', verified: false };
+	});
 
 	// 원화 콤마 포맷
 	function won(n: number): string {
@@ -49,13 +61,18 @@
 	{#if $predictionLoading}
 		<div class="predict-loading">
 			<div class="predict-spinner"></div>
-			<span>모델 학습 중</span>
-			<span class="predict-progress">1년치 데이터 수집 → 학습 → 5일 예측 (약 10~30초)</span>
+			<span>5일 예측 계산 중</span>
+			<span class="predict-progress">확정 일봉 기준 추론 중 (공용 모델 미배치 시 즉석 학습 최대 30초)</span>
 		</div>
 	{:else if $predictionError}
 		<div class="predict-error">{$predictionError}</div>
 	{:else if $prediction && $prediction.code === $selectedStock && $prediction.predictions.length > 0}
 		<!-- 응답 종목이 지금 선택 종목일 때만 그림 (다른 종목의 예측 표시 방지) -->
+		{#if sourceBadge}
+			<div class="predict-source" class:verified={sourceBadge.verified} class:unverified={!sourceBadge.verified}>
+				{sourceBadge.text}
+			</div>
+		{/if}
 		<!-- 검증 지표 — 검증 구간(재학습 전)의 5일 누적 수익률 기준, 0% 예측(변화 없음)과 비교 -->
 		<div class="predict-metrics">
 			<div class="metric-item">

@@ -147,21 +147,38 @@ class DirectionBaseTest(unittest.TestCase):
             with self.subTest(price=price):
                 self.assertEqual(s.labscore(predrow([100_000] * 5), price)[0], 0)
 
-    # 기준가 대비 +4% 연속 상승 예측은 현재가가 얼마든 같은 점수(+만점)
+    # 기준가 대비 +4% 연속 상승 예측 — 현재가가 목표가(104,000) 미만이면 +만점, 이미 목표 이상(priced-in)이면 0점
     def testrise(self):
         s = Scorer()
         closes = [100_800, 101_600, 102_400, 103_200, 104_000]
-        for price in (95_000, 100_000, 101_000, 103_000, 104_000, 105_000):
+        for price in (95_000, 100_000, 101_000, 103_000):
             with self.subTest(price=price):
                 self.assertEqual(s.labscore(predrow(closes), price)[0], strat.W_PREDICT)
+        for price in (104_000, 105_000):
+            with self.subTest(priced_in=price):
+                score, reason = s.labscore(predrow(closes), price)
+                self.assertEqual(score, 0)
+                self.assertIn("이미 반영", reason)
 
-    # 기준가 대비 −4% 연속 하락 예측은 현재가가 얼마든 같은 점수(−만점)
+    # 기준가 대비 −4% 연속 하락 예측 — 현재가가 목표가(96,000) 초과이면 −만점, 이미 목표 이하이면 0점
     def testfall(self):
         s = Scorer()
         closes = [99_200, 98_400, 97_600, 96_800, 96_000]
-        for price in (95_000, 96_000, 100_000, 105_000):
+        for price in (100_000, 105_000):
             with self.subTest(price=price):
                 self.assertEqual(s.labscore(predrow(closes), price)[0], -strat.W_PREDICT)
+        for price in (95_000, 96_000):
+            with self.subTest(priced_in=price):
+                score, reason = s.labscore(predrow(closes), price)
+                self.assertEqual(score, 0)
+                self.assertIn("이미 반영", reason)
+
+    # 상승/하락 uptrend_cnt 대칭성 — 5일 중 2일 상승·3일 하락(-4%)도 강하락(-만점)
+    def testsymmetry(self):
+        s = Scorer()
+        # d1↑, d2↓, d3↑, d4↓, d5↓ → uptrend_cnt = 2, 최종 -4%
+        closes = [100_500, 99_000, 99_500, 97_000, 96_000]
+        self.assertEqual(s.labscore(predrow(closes), 100_000)[0], -strat.W_PREDICT)
 
     # 기준가가 없거나 0이면 0점 — 옛 형식 예측을 현재가로 비교하지 않음
     def testnobase(self):

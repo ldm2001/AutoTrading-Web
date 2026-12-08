@@ -21,7 +21,7 @@ from config import settings
 # 사양(SPEC·FEATURES·WARM)과 버전 — 종목별 core()·공용 학습·서빙 추론이 같은 값을 씀 (정의는 spec.py 한 곳)
 from service.ai.spec import FEATURES, PROFILE, SPEC, VERSION, WARM
 from service.infra.ttl_cache import TTLCache
-from service.market.holidays import CLOSE, lastday, mkt, nextday
+from service.market.holidays import CLOSE, KST, lastday, mkt, nextday
 
 logger = logging.getLogger(__name__)
 
@@ -29,25 +29,36 @@ logger = logging.getLogger(__name__)
 WEIGHTS = "weights.pt"
 META    = "meta.json"
 
-# 예측 캐시 키 — 결과 형식이 바뀌면 버전을 올려 재배포 뒤 Redis의 옛 형식이 읽히지 않게 함
-# (v2: base_close·base_date, v3: 예측 {date, close, change_pct}·지표 {mae, mae_zero, skill, n_val}, v4: source·validated·spec)
-_KEY = "pred:v4:"
-# 학습 최소 확정 일봉 수 — 미만이면 학습하지 않음
+# 예측 캐시 키 접두사 — 모델 출처·사양 버전·가중치 해시·검증 상태를 키에 포함해 재배포/승인 전환 시 즉시 격리
+# (v2: base_close·base_date, v3: {date, close, change_pct}·skill, v4: source·validated·spec, v5: 모델 지문 포함)
+_KEY = "pred:v5:"
+# 종목별 즉석 학습 최소 확정 일봉 수 — 미만이면 학습하지 않음
 _MIN_ROWS = 200
+# 공용 모델 추론 최소 확정 일봉 수 — 피처 워밍업(WARM) + 시퀀스 길이(seq)
+_MIN_INFER_ROWS = WARM + SPEC["seq"]
+# 타깃 구간 최대 허용 달력일 — 장기 거래정지로 5거래일 타깃이 수 주 이상 벌어진 윈도우는 학습에서 제외
+_MAX_SPAN_DAYS = 25
+# 다중 지평선(1~5일) 손실 가중치 — 1일차(장중 방향성)·5일차(스윙/Rank IC)에 더 높은 비중
+_HORIZON_WEIGHTS = (1.0, 0.75, 0.75, 1.0, 1.5)
 # 기준일이 최근 확정 거래일과 다를 때(공급자 지연 등) 캐시 초
 _LAG_TTL = 600
 # 캐시 최소 초
 _MIN_TTL = 60
 # FDR 일봉 조회 대기 한도(초) — FinanceDataReader에는 타임아웃이 없어 별도 데몬 스레드에서 돌리고, 넘기면 버림(예측 실패)
 _FDR_WAIT = 15.0
+# timebox 동시 실행 상한 — 외부 공급자 행(hang) 지속 시 버려진 데몬 스레드 무한 누적 방지
+_TIMEBOX_SLOTS = threading.BoundedSemaphore(8)
 
-# 예측 캐시 유효기간(초) — 입력(확정 일봉)이 바뀔 수 있는 다음 시점(다음 개장일 15:30)까지, 최소 60초
+
+# 예측 캐시 유효기간(초) — 입력(확정 일봉)이 바뀔 수 있는 다음 시점(다음 개장일 15:30 KST)까지, 최소 60초
 # 기준일이 가장 최근 확정 거래일보다 이전(공급자 지연)·이후(미완성봉 의심)이거나 없으면 600초
 def predttl(base_date: str | None, now: datetime) -> float:
     try:
         base = date.fromisoformat(base_date)
     except (TypeError, ValueError):
         return _LAG_TTL
+    if now.tzinfo is not None:
+        now = now.astimezone(KST)
     last = lastday(now)
     if base != last:
         return _LAG_TTL
@@ -56,17 +67,22 @@ def predttl(base_date: str | None, now: datetime) -> float:
                         hour=CLOSE.hour, minute=CLOSE.minute, second=0, microsecond=0)
     return max((until - now).total_seconds(), _MIN_TTL)
 
+
 # 종목 코드 고정 시드 — 같은 입력이면 같은 예측 (프로세스마다 다른 hash() 대신 crc32)
 def codeseed(symbol: str) -> int:
     return zlib.crc32(symbol.zfill(6).encode())
+
 
 # 한도 초과 — timebox가 한도 안에 끝나지 않은 호출을 버림 (조회 자체가 낸 TimeoutError와 구분)
 class Overtime(TimeoutError):
     pass
 
+
 # 한도 있는 호출 — call을 데몬 스레드에서 돌리고 wait초까지만 기다림. 끝나면 결과(스레드 안 예외는 다시 올림), 넘기면 Overtime
-# 넘긴 뒤 스레드는 버림 — 늦은 값·예외는 스레드 안에서 받아 두기만 해서 밖으로 나오지 않고, 데몬이라 프로세스 종료를 막지 않음
+# 동시 슬롯 상한(_TIMEBOX_SLOTS)으로 장애 시 데몬 스레드 무한 누적을 막고, 늦은 값·예외는 스레드 안에서 흡수
 def timebox(call, wait: float, name: str = "timebox"):
+    if not _TIMEBOX_SLOTS.acquire(blocking=False):
+        raise Overtime("외부 조회 동시 한도 초과")
     box: dict = {}
 
     def body() -> None:
@@ -74,6 +90,8 @@ def timebox(call, wait: float, name: str = "timebox"):
             box["value"] = call()
         except BaseException as e:
             box["error"] = e
+        finally:
+            _TIMEBOX_SLOTS.release()
 
     worker = threading.Thread(target=body, name=name, daemon=True)
     worker.start()
@@ -84,28 +102,51 @@ def timebox(call, wait: float, name: str = "timebox"):
         raise box["error"]
     return box["value"]
 
-# 일봉(Open·High·Low·Close·Volume) → 피처 7열 (FEATURES 순서, 앞 WARM행 버림, 각 행은 그날까지의 값만 씀)
-# 남은 행에 NaN·inf가 있으면 0으로 바꾸지 않고 ValueError (종가 결측, 고가·저가 0 등)
+
+# 일봉(Open·High·Low·Close·Volume) → 피처 13열 (FEATURES 순서, 앞 WARM행 버림, 각 행은 그날까지의 값만 씀)
+# KRX 거래정지일(Volume=0 & O=H=L=0 & Close>0)만 평탄봉으로 보정하고, 그 외 NaN·inf·정상일 0가는 ValueError
 def features(df: pd.DataFrame) -> pd.DataFrame:
     missing = [c for c in ("Open", "High", "Low", "Close", "Volume") if c not in df.columns]
     if missing:
         raise ValueError(f"필수 컬럼 부족: {missing}")
+    df = df.sort_index()
+    df = df[~df.index.duplicated(keep="last")]
     o, hi, lo, c, v = (df[k].astype(float) for k in ("Open", "High", "Low", "Close", "Volume"))
-    # RSI14 (단순 이동평균, 옛 feat()와 같은 식)
+    # KRX 거래정지일(거래량 0, 시·고·저 0, 종가 양수)은 전일 종가 기준 평탄봉으로 보정
+    halt = (v == 0) & (o == 0) & (hi == 0) & (lo == 0) & (c > 0)
+    if halt.any():
+        o  = o.where(~halt, c)
+        hi = hi.where(~halt, c)
+        lo = lo.where(~halt, c)
+    # RSI14 — 14일 무변동(gain=0, loss=0)은 중립 50으로 처리
     delta = c.diff()
-    gain  = delta.where(delta > 0, 0).rolling(window=14).mean()
-    loss  = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-    rsi   = 100 - (100 / (1 + gain / (loss + 1e-10)))
+    gain  = delta.where(delta > 0, 0.0).rolling(window=14).mean()
+    loss  = (-delta.where(delta < 0, 0.0)).rolling(window=14).mean()
+    flat  = (gain == 0) & (loss == 0)
+    rsi   = pd.Series(
+        np.where(flat, 50.0, 100 - (100 / (1 + gain / (loss + 1e-10)))),
+        index=df.index,
+    )
     with np.errstate(divide="ignore", invalid="ignore"):
+        ret     = np.log(c / c.shift(1))
+        sigma20 = ret.rolling(window=20).std(ddof=0)
+        h20     = hi.rolling(window=20).max()
+        l20     = lo.rolling(window=20).min()
         out = pd.DataFrame({
-            "ret":   np.log(c / c.shift(1)),
-            "range": np.log(hi / lo),
-            "body":  np.log(c / o),
-            "ma5":   c / c.rolling(window=5).mean() - 1,
-            "ma20":  c / c.rolling(window=20).mean() - 1,
+            "ret":     ret,
+            "ret5":    np.log(c / c.shift(5)),
+            "gap":     np.log(o / c.shift(1)),
+            "range":   np.log(hi / lo),
+            "body":    np.log(c / o),
+            "clv":     np.where(hi > lo, (2 * c - hi - lo) / (hi - lo), 0.0),
+            "ma5":     c / c.rolling(window=5).mean() - 1,
+            "ma20":    c / c.rolling(window=20).mean() - 1,
+            "sigma20": sigma20,
+            "ret_z":   ret / np.maximum(sigma20, 1e-4),
+            "pos20":   np.where(h20 > l20, (c - l20) / (h20 - l20) - 0.5, 0.0),
             # 거래정지일(거래량 0)에도 유한
-            "vol":   np.log((v + 1) / (v.rolling(window=20).mean() + 1)),
-            "rsi":   rsi / 100 - 0.5,
+            "vol":     np.log((v + 1) / (v.rolling(window=20).mean() + 1)),
+            "rsi":     rsi / 100 - 0.5,
         }, index=df.index)[list(FEATURES)].iloc[WARM:]
     bad = ~np.isfinite(out.to_numpy())
     if bad.any():
@@ -113,10 +154,13 @@ def features(df: pd.DataFrame) -> pd.DataFrame:
         raise ValueError(f"피처 비유한값(NaN/inf): {FEATURES[col]} {out.index[row]}")
     return out
 
+
 # 피처 → 윈도우 (X: 끝 행까지 seq행, y: 끝 행 종가 대비 1~horizon일 뒤 종가의 누적 로그수익률, ends: 끝 행 번호)
-# close는 일봉 종가 — 피처 날짜로 맞춤, 비었거나 0 이하면 ValueError
+# close는 일봉 종가 — 피처 날짜로 맞춤, 비었거나 0 이하면 ValueError; 장기 거래정지 구간(달력일 > _MAX_SPAN_DAYS) 제외
 def windows(feats: pd.DataFrame, close: pd.Series, seq: int = SPEC["seq"],
             horizon: int = SPEC["horizon"]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    close = close.sort_index()
+    close = close[~close.index.duplicated(keep="last")]
     close = close.reindex(feats.index).astype(float).to_numpy()
     with np.errstate(divide="ignore", invalid="ignore"):
         logc = np.log(close)
@@ -127,9 +171,16 @@ def windows(feats: pd.DataFrame, close: pd.Series, seq: int = SPEC["seq"],
     if count <= 0:
         return np.empty((0, seq, x.shape[1])), np.empty((0, horizon)), np.empty(0, dtype=int)
     ends = np.arange(seq - 1, seq - 1 + count)
-    X    = np.stack([x[e - seq + 1: e + 1] for e in ends])
-    y    = np.stack([logc[e + 1: e + 1 + horizon] - logc[e] for e in ends])
+    if isinstance(feats.index, pd.DatetimeIndex):
+        max_days = max(_MAX_SPAN_DAYS, horizon * 5)
+        spans = (feats.index[ends + horizon] - feats.index[ends]).days
+        ends = ends[spans <= max_days]
+    if len(ends) == 0:
+        return np.empty((0, seq, x.shape[1])), np.empty((0, horizon)), np.empty(0, dtype=int)
+    X = np.stack([x[e - seq + 1: e + 1] for e in ends])
+    y = np.stack([logc[e + 1: e + 1 + horizon] - logc[e] for e in ends])
     return X, y, ends
+
 
 # 시간순 분할 (윈도우 수 → 학습 윈도우 수, 검증 첫 윈도우 번호) — 검증은 뒤쪽 15%(최소 20)
 # 학습은 검증 앞 horizon개를 버림(purge) → 학습 타깃의 마지막 날 < 검증 첫 윈도우의 기준일(컷)
@@ -141,6 +192,7 @@ def holdout(total: int, horizon: int = SPEC["horizon"]) -> tuple[int, int]:
         raise ValueError(f"학습 윈도우 부족: 전체 {total}개 (검증 {nval}, purge {horizon})")
     return ntr, v0
 
+
 # 표준화 통계 — 피처 평균·표준편차(rows), 타깃 표준편차(targets, 열마다), 표준편차 0이면 1
 def moments(rows: np.ndarray, targets: np.ndarray) -> dict:
     rows, targets = np.asarray(rows, dtype=float), np.asarray(targets, dtype=float)
@@ -151,9 +203,12 @@ def moments(rows: np.ndarray, targets: np.ndarray) -> dict:
         "ysd": np.where(ysd > 1e-12, ysd, 1.0),
     }
 
-# 피처 표준화 (통계는 moments())
+
+# 피처 표준화 + 이상치 클리핑 (±SPEC["clip"], 상·하한가·권리락 극단값 완화)
 def zscore(x: np.ndarray, stats: dict) -> np.ndarray:
-    return (np.asarray(x, dtype=float) - stats["mu"]) / stats["sd"]
+    clip = SPEC["clip"]
+    return np.clip((np.asarray(x, dtype=float) - stats["mu"]) / stats["sd"], -clip, clip)
+
 
 # 일봉 → 학습·검증 표본 (통계는 학습 윈도우의 입력 행·타깃으로만 계산, 타깃은 표준편차로만 나눔)
 # 반환: feats·X·y·ends(원본), ntr·v0(분할), cut(검증 첫 윈도우의 기준일), stats, xt·yt(학습), xv·yv(검증)
@@ -168,6 +223,7 @@ def samples(df: pd.DataFrame, seq: int = SPEC["seq"], horizon: int = SPEC["horiz
         "cut": feats.index[ends[v0]], "stats": stats,
         "xt": xs[:ntr], "yt": ys[:ntr], "xv": xs[v0:], "yv": ys[v0:],
     }
+
 
 # 여러 종목 일봉 → 공용 학습·검증 표본 (피처·윈도우는 samples()와 같은 함수, 종목은 코드 순)
 # 날짜 컷 하나를 모든 종목에 씀: 학습 = 타깃 마지막 날 < 컷, 검증 = 기준일 ≥ 컷, 그 사이(기준일 < 컷 ≤ 타깃 끝) 윈도우는 버림(purge)
@@ -235,6 +291,7 @@ def panel(frames: dict, cut=None, seq: int = SPEC["seq"], horizon: int = SPEC["h
         "codes": [p["code"] for p in parts], "skipped": skipped,
     }
 
+
 # 시계열 데이터셋
 class StockDataset(Dataset):
     def __init__(self, X: np.ndarray, y: np.ndarray):
@@ -246,6 +303,7 @@ class StockDataset(Dataset):
 
     def __getitem__(self, idx):
         return self.X[idx], self.y[idx]
+
 
 # 시퀀스 위치 인코딩
 class PositionalEncoding(nn.Module):
@@ -264,7 +322,8 @@ class PositionalEncoding(nn.Module):
     def forward(self, x):
         return x + self.pe[: x.size(0), :]
 
-# Transformer 인코더 기반 수익률 예측 모델 — 시간축 평균 풀링 뒤 선형 헤드 (Flatten 헤드 없음)
+
+# Transformer 인코더 기반 수익률 예측 모델 — Pre-LN + √d_model 스케일링 + 마지막 시점·Attention 풀링 결합
 class StockTransformer(nn.Module):
     def __init__(
         self,
@@ -278,35 +337,61 @@ class StockTransformer(nn.Module):
         dropout: float = SPEC["dropout"],
     ):
         super().__init__()
+        self.scale               = math.sqrt(d_model)
         self.embedding           = nn.Linear(input_dim, d_model)
         self.positional_encoding = PositionalEncoding(d_model, max_len=sequence_length)
-        # dim_feedforward 명시 — 기본값 2048이면 파라미터 대부분이 FFN에 몰림
+        # Pre-LN(norm_first=True) — 워밍업 없는 소표본 학습 안정화, dim_feedforward 명시
         encoder_layer            = nn.TransformerEncoderLayer(
-            d_model=d_model, nhead=nhead, dim_feedforward=dim_feedforward, dropout=dropout, batch_first=True
+            d_model=d_model, nhead=nhead, dim_feedforward=dim_feedforward, dropout=dropout,
+            batch_first=True, norm_first=True,
         )
-        self.transformer_encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        self.fc                  = nn.Linear(d_model, output_dim)
+        self.transformer_encoder = nn.TransformerEncoder(
+            encoder_layer, num_layers=num_layers, enable_nested_tensor=False,
+        )
+        self.norm                = nn.LayerNorm(d_model)
+        self.attn_pool           = nn.Linear(d_model, 1)
+        self.fc                  = nn.Linear(d_model * 2, output_dim)
 
     def forward(self, x):
-        x = self.embedding(x)
-        x = self.positional_encoding(x.permute(1, 0, 2))
-        x = x.permute(1, 0, 2)
-        x = self.transformer_encoder(x)
-        return self.fc(x.mean(dim=1))
+        x = self.embedding(x) * self.scale
+        x = self.positional_encoding(x.permute(1, 0, 2)).permute(1, 0, 2)
+        x = self.norm(self.transformer_encoder(x))
+        w = torch.softmax(self.attn_pool(x), dim=1)
+        pooled = (x * w).sum(dim=1)
+        return self.fc(torch.cat([x[:, -1, :], pooled], dim=-1))
+
+
+# 지평선 가중 Huber 손실 — 1일차(단기 방향)·5일차(스윙/Rank IC) 비중 강화
+class _HorizonHuber(nn.Module):
+    def __init__(self, horizon: int):
+        super().__init__()
+        self.base = nn.HuberLoss(reduction="none")
+        raw = _HORIZON_WEIGHTS if horizon == len(_HORIZON_WEIGHTS) else (1.0,) * horizon
+        w = torch.tensor(raw, dtype=torch.float32)
+        self.register_buffer("weights", w / w.mean())
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        return (self.base(pred, target) * self.weights).mean()
+
 
 # 시드 고정 모델 생성 — 같은 시드면 같은 초기 가중치 (뒤따르는 셔플·드롭아웃도 이 시드에서 이어짐)
 def network(seed: int, inputs: int, outputs: int, seq: int) -> StockTransformer:
     torch.manual_seed(seed)
     return StockTransformer(inputs, outputs, seq)
 
-# 학습 1에폭 (셔플 배치)
-def epoch(model: nn.Module, loader: DataLoader, optimizer, criterion) -> None:
+
+# 학습 1에폭 (셔플 배치 + gradient clipping)
+def epoch(model: nn.Module, loader: DataLoader, optimizer, criterion,
+          grad_clip: float = SPEC["grad_clip"]) -> None:
     model.train()
     for X_b, y_b in loader:
         optimizer.zero_grad()
         loss = criterion(model(X_b), y_b)
         loss.backward()
+        if grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         optimizer.step()
+
 
 # 검증 손실 — 샘플 수로 가중한 평균 (배치 평균의 평균이 아님, 마지막 배치가 작아도 같은 무게), 표본 없으면 inf
 def valloss(model: nn.Module, loader: DataLoader, criterion) -> float:
@@ -318,9 +403,16 @@ def valloss(model: nn.Module, loader: DataLoader, criterion) -> float:
             count += len(X_b)
     return total / count if count else float("inf")
 
+
 # 옵티마이저 — AdamW (lr·weight_decay는 SPEC)
 def adamw(model: nn.Module):
     return torch.optim.AdamW(model.parameters(), lr=SPEC["lr"], weight_decay=SPEC["decay"])
+
+
+# 코사인 LR 스케줄러 — 에폭 수에 맞춰 lr → 0.1×lr로 완만히 감쇠
+def cosine(optimizer, rounds: int):
+    return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(rounds, 1), eta_min=SPEC["lr"] * 0.1)
+
 
 # 검증으로 에폭 수 고르기 — 검증 손실이 가장 낮은 에폭의 가중치와 그 에폭 수 (patience 동안 개선 없으면 중단)
 # 검증 손실이 한 번도 유한하지 않으면(발산·NaN) ValueError
@@ -330,10 +422,12 @@ def trial(xt: np.ndarray, yt: np.ndarray, xv: np.ndarray, yv: np.ndarray, seed: 
     train     = DataLoader(StockDataset(xt, yt), batch_size=SPEC["batch"], shuffle=True)
     val       = DataLoader(StockDataset(xv, yv), batch_size=SPEC["batch"])
     opt       = adamw(model)
-    criterion = nn.HuberLoss()
+    sched     = cosine(opt, epochs)
+    criterion = _HorizonHuber(yt.shape[-1])
     best, state, chosen, stale = float("inf"), None, 0, 0
     for n in range(1, epochs + 1):
         epoch(model, train, opt, criterion)
+        sched.step()
         loss = valloss(model, val, criterion)
         if math.isfinite(loss) and loss < best:
             best, chosen, stale = loss, n, 0
@@ -344,20 +438,26 @@ def trial(xt: np.ndarray, yt: np.ndarray, xv: np.ndarray, yv: np.ndarray, seed: 
             break
     if state is None:
         raise ValueError("검증 손실이 유한하지 않음 (학습 발산)")
+    if chosen <= 1 and epochs > 1:
+        logger.warning(f"조기 과적합 의심: 검증 최저 손실이 1에폭에서 발생 (max={epochs})")
     model.load_state_dict(state)
     model.eval()
     return model, chosen
 
-# 전체 윈도우(학습+검증)로 같은 시드에서 rounds 에폭 다시 학습 (조기 종료 없음)
+
+# 전체 윈도우(학습+검증)로 같은 시드에서 rounds 에폭 다시 학습 (조기 종료 없음, 코사인 감쇠)
 def fullmodel(x: np.ndarray, y: np.ndarray, seed: int, rounds: int, seq: int) -> nn.Module:
     model     = network(seed, x.shape[-1], y.shape[-1], seq)
     loader    = DataLoader(StockDataset(x, y), batch_size=SPEC["batch"], shuffle=True)
     opt       = adamw(model)
-    criterion = nn.HuberLoss()
+    sched     = cosine(opt, rounds)
+    criterion = _HorizonHuber(y.shape[-1])
     for _ in range(rounds):
         epoch(model, loader, opt, criterion)
+        sched.step()
     model.eval()
     return model
+
 
 # 표준화 입력 → 누적 로그수익률 (모델 출력 × 타깃 표준편차)
 def inference(model: nn.Module, xs: np.ndarray, ysd: np.ndarray) -> np.ndarray:
@@ -366,12 +466,14 @@ def inference(model: nn.Module, xs: np.ndarray, ysd: np.ndarray) -> np.ndarray:
         out = model(torch.tensor(np.asarray(xs), dtype=torch.float32)).numpy().astype(float)
     return out * ysd
 
+
 # 예측 입력 — 피처의 마지막 seq행 (종목별 core()·공용 projection()이 같이 씀), 모자라면 ValueError
 def latest(feats: pd.DataFrame, seq: int = SPEC["seq"]) -> np.ndarray:
     rows = feats.to_numpy(dtype=float)
     if len(rows) < seq:
         raise ValueError(f"예측 입력 부족: 피처 {len(rows)}행 < {seq}행")
     return rows[-seq:]
+
 
 # 검증 지표 — 5일 누적 단순 수익률(%) 기준 모델 MAE, 0% 예측 MAE, skill = 1 − mae/mae_zero(음수 가능, 0% MAE가 0이면 None)
 def scorecard(pred, true) -> dict:
@@ -384,6 +486,7 @@ def scorecard(pred, true) -> dict:
         "skill":    round(1 - mae / zero, 4) if zero > 0 else None,
         "n_val":    int(len(true)),
     }
+
 
 # 공용 모델 읽기 — folder의 meta.json·weights.pt → {"model", "stats", "meta"}, 쓸 수 없으면 None (예외를 던지지 않음)
 # None: 파일 없음, 메타 손상, 사양(version·spec)이 지금 코드와 다름, 가중치 해시가 메타와 다름, 가중치·통계 손상
@@ -418,6 +521,7 @@ def artifact(folder) -> dict | None:
         logger.warning(f"공용 모델 읽기 실패 — 쓰지 않음 ({folder}): {repr(e)[:300]}")
         return None
 
+
 # 기준일 다음 n개 개장일 (mkt() 기준 — 주말·휴장일 건너뜀)
 def sessions(day: date, n: int) -> list[date]:
     out = []
@@ -425,6 +529,7 @@ def sessions(day: date, n: int) -> list[date]:
         day = nextday(day)
         out.append(day)
     return out
+
 
 # 누적 로그수익률 → 예측 항목 {date, close, change_pct} (close = round(기준가 × exp(r)), change_pct = 그 close의 기준가 대비 %)
 def curve(base: int, day: date, rets) -> list[dict]:
@@ -436,20 +541,25 @@ def curve(base: int, day: date, rets) -> list[dict]:
         out.append({"date": d.isoformat(), "close": close, "change_pct": round((close - base) / base * 100, 2)})
     return out
 
+
 # 공용 모델 추론 — 확정 일봉 → core()와 같은 형식 + source·validated·spec (학습 없음, 같은 입력이면 같은 출력)
-# 입력은 마지막 seq행 피처를 메타의 full 통계로 표준화한 것, 지표는 메타의 개발 구간 값
-# validated는 메타 값이 정확히 true일 때만 True (문자열·숫자·없음은 False), spec은 메타의 버전
+# 최근 _MIN_INFER_ROWS(WARM+seq=40)행만 피처 계산에 써서 과거 결손·신규 상장주도 안전하게 추론
 def projection(stock_df: pd.DataFrame, bundle: dict, label: str = "") -> dict:
-    if len(stock_df) < _MIN_ROWS:
-        raise ValueError(f"예측 데이터 부족: {label} ({len(stock_df)}일 < {_MIN_ROWS}일)")
+    if len(stock_df) < _MIN_INFER_ROWS:
+        raise ValueError(f"예측 데이터 부족: {label} ({len(stock_df)}일 < {_MIN_INFER_ROWS}일)")
+    tail  = stock_df.sort_index()
+    tail  = tail[~tail.index.duplicated(keep="last")]
+    if len(tail) < _MIN_INFER_ROWS:
+        raise ValueError(f"예측 데이터 부족: {label} ({len(tail)}일 < {_MIN_INFER_ROWS}일)")
+    tail  = tail.iloc[-_MIN_INFER_ROWS:]
     stats = bundle["stats"]
     meta  = bundle.get("meta") or {}
-    x     = zscore(latest(features(stock_df), SPEC["seq"]), stats)
+    x     = zscore(latest(features(tail), SPEC["seq"]), stats)
     rets  = inference(bundle["model"], x[None], stats["ysd"])[0]
     if not np.isfinite(rets).all():
         raise ValueError(f"예측값이 유한하지 않음: {label}")
-    base = int(round(float(stock_df["Close"].iloc[-1])))
-    day  = pd.Timestamp(stock_df.index[-1]).date()
+    base = int(round(float(tail["Close"].iloc[-1])))
+    day  = pd.Timestamp(tail.index[-1]).date()
     return {
         "predictions": curve(base, day, rets),
         "metrics":     dict(meta.get("metrics") or {}),
@@ -460,20 +570,21 @@ def projection(stock_df: pd.DataFrame, bundle: dict, label: str = "") -> dict:
         "spec":        meta.get("version"),
     }
 
+
 # Transformer 기반 주가 예측 엔진
 class Predictor:
 
-    # 캐시/쓰레드풀 초기화
+    # 캐시/쓰레드풀 초기화 (torch 스레드 제한은 main.py 서버 기동 시 적용 — 오프라인 CLI는 멀티코어 유지)
     def __init__(self):
-        self._cache       = TTLCache()
-        # 학습은 한 번에 1건 — 동시 학습이면 전역 시드를 걸어도 결과가 갈림
-        self._executor    = ThreadPoolExecutor(max_workers=1)
-        self._FAIL_TTL    = 600   # 백그라운드 학습 실패 후 재시도 차단 10분
+        self._cache          = TTLCache()
+        # 종목별 학습은 한 번에 1건 — 동시 학습이면 전역 시드를 걸어도 결과가 갈림
+        self._executor       = ThreadPoolExecutor(max_workers=1)
+        # 공용 모델 추론·외부 일봉 I/O는 별도 풀로 분리해 학습과 Head-of-Line 경합 방지
+        self._infer_executor = ThreadPoolExecutor(max_workers=4)
+        self._FAIL_TTL       = 600   # 백그라운드 학습 실패 후 재시도 차단 10분
         self._inflight: dict[str, asyncio.Task] = {}
         # 백그라운드 학습 태스크 참조 (GC 방지)
         self._bg: set[asyncio.Task] = set()
-        # 같은 프로세스의 매매 루프와 CPU 경합 방지 — 학습 내부 스레드 제한
-        torch.set_num_threads(1)
         # 공용 모델 (bundle()이 처음 부를 때 한 번 읽음, 없음도 기억)
         self._pool: dict | None = None
         self._probed = False
@@ -492,18 +603,33 @@ class Predictor:
                                 f"종목 {meta.get('count')} · validated={meta.get('validated') is True}")
             return self._pool
 
+    # 캐시 키 — 모델 출처·사양 버전·가중치 해시·검증 상태를 포함해 모델 교체·승인 변경 시 옛 캐시와 즉시 격리
+    def cachekey(self, symbol: str) -> str:
+        symbol = symbol.zfill(6)
+        pool = self.bundle()
+        if pool is not None:
+            meta = pool.get("meta") or {}
+            ver = meta.get("version") or VERSION
+            sha = str(meta.get("weights_sha256") or "")[:8]
+            val = 1 if meta.get("validated") is True else 0
+            return f"{_KEY}pooled:{ver}:{sha}:{val}:{symbol}"
+        return f"{_KEY}per:{VERSION}:{symbol}"
+
     # 1년치 주가 데이터 수집 (FDR 우선, YFinance 폴백)
-    # FDR은 별도 데몬 스레드에서 wait초(기본 _FDR_WAIT)까지만 기다림 — 넘기면 조회를 버리고 예측 실패 (yfinance로 넘어가지 않음, 하나뿐인 학습 스레드를 묶지 않음)
+    # FDR은 별도 데몬 스레드에서 wait초(기본 _FDR_WAIT)까지만 기다림 — 넘기면 조회를 버리고 예측 실패 (yfinance로 넘어가지 않음, 학습 스레드를 묶지 않음)
     def raw(self, symbol: str, wait: float | None = None) -> pd.DataFrame:
         symbol     = symbol.zfill(6)
         wait       = _FDR_WAIT if wait is None else wait
-        end_date   = datetime.now().strftime("%Y-%m-%d")
-        start_date = (datetime.now() - timedelta(days=365)).strftime("%Y-%m-%d")
+        now        = datetime.now(KST)
+        end_date   = now.strftime("%Y-%m-%d")
+        start_date = (now - timedelta(days=365)).strftime("%Y-%m-%d")
         # FDR 시도
         try:
             import FinanceDataReader as fdr
             data = timebox(lambda: fdr.DataReader(symbol, start_date, end_date), wait, name=f"fdr-{symbol}")
             if data is not None and not data.empty:
+                data = data.sort_index()
+                data = data[~data.index.duplicated(keep="last")]
                 data = self.settled(data, symbol)
                 logger.info(f"FDR 데이터 수집 성공: {symbol} ({len(data)}일)")
                 return data
@@ -512,14 +638,20 @@ class Predictor:
             raise ValueError(f"데이터 수집 실패: {symbol} (FDR {wait:g}초 응답 없음)") from e
         except Exception as e:
             logger.warning(f"FDR 실패 {symbol}: {e}")
-        # YFinance 폴백
+        # YFinance 폴백 — end 파라미터가 exclusive이므로 +1일 전달, 인덱스는 tz-naive로 정규화
         try:
             import yfinance as yf
+            yf_end = (now + timedelta(days=1)).strftime("%Y-%m-%d")
             for suffix in [".KS", ".KQ"]:
                 ticker = f"{symbol}{suffix}"
                 stock  = yf.Ticker(ticker)
-                data   = stock.history(start=start_date, end=end_date, timeout=10)
+                data   = stock.history(start=start_date, end=yf_end, timeout=10)
                 if not data.empty:
+                    if getattr(data.index, "tz", None) is not None:
+                        data = data.copy()
+                        data.index = data.index.tz_localize(None)
+                    data = data.sort_index()
+                    data = data[~data.index.duplicated(keep="last")]
                     data = self.settled(data, ticker)
                     logger.info(f"YF 데이터 수집 성공: {ticker} ({len(data)}일)")
                     return data
@@ -527,14 +659,14 @@ class Predictor:
             logger.warning(f"YFinance 실패 {symbol}: {e}")
         raise ValueError(f"데이터 수집 실패: {symbol}")
 
-    # 장 마감 전이면 형성 중인 당일봉을 제거 (네이버/야후 일봉은 장중 미완성 봉 포함)
+    # 장 마감(15:30 KST) 전이면 형성 중인 당일봉을 제거 (네이버/야후 일봉은 장중 미완성 봉 포함)
     def settled(self, df: pd.DataFrame, symbol: str) -> pd.DataFrame:
         if df.empty:
             return df
-        now = datetime.now()
+        now = datetime.now(KST)
         if not mkt(now.date()):
             return df
-        if now >= now.replace(hour=15, minute=30, second=0, microsecond=0):
+        if now.time() >= CLOSE:
             return df
         if df.index[-1].date() == now.date():
             logger.info(f"당일 미완성봉 제외: {symbol}")
@@ -597,8 +729,9 @@ class Predictor:
             raise ValueError(f"예측값이 유한하지 않음: {symbol}")
 
         # 예측 기준 — 학습에 쓴 확정 일봉의 마지막 종가(파이썬 int, JSON 직렬화 안전)와 날짜, 날짜는 다음 개장일부터
-        base = int(round(float(stock_df["Close"].iloc[-1])))
-        day  = pd.Timestamp(stock_df.index[-1]).date()
+        ordered = stock_df.sort_index()
+        base = int(round(float(ordered["Close"].iloc[-1])))
+        day  = pd.Timestamp(ordered.index[-1]).date()
 
         elapsed = time.time() - start_t
         logger.info(f"[{symbol}] 예측 완료: {elapsed:.1f}초, 에폭 {chosen}, "
@@ -617,12 +750,12 @@ class Predictor:
 
     # 캐시된 예측 조회 (없으면 None)
     def cached(self, symbol: str) -> dict | None:
-        return self._cache.lookup(f"{_KEY}{symbol.zfill(6)}")
+        return self._cache.lookup(self.cachekey(symbol))
 
     # 비동기 예측 진입점 (캐시 + 동일 종목 동시 요청은 학습 1회로 병합)
     async def forecast(self, symbol: str) -> dict:
         symbol = symbol.zfill(6)
-        key = f"{_KEY}{symbol}"
+        key = self.cachekey(symbol)
         cached = self._cache.lookup(key)
         if cached is not None:
             logger.info(f"캐시 사용: {symbol}")
@@ -630,12 +763,14 @@ class Predictor:
 
         task = self._inflight.get(symbol)
         if task is None:
-            # 학습 1회 실행 후 캐시 저장
+            # 공용 모델 추론은 병렬 I/O·추론 풀, 즉석 학습은 시드 격리 1스레드 풀
+            pool_exec = self._infer_executor if self.bundle() is not None else self._executor
+
             async def slot() -> dict:
                 loop   = asyncio.get_running_loop()
-                result = await loop.run_in_executor(self._executor, self.training, symbol)
-                # 다음 확정 일봉이 나올 때까지 캐시 (settled()와 같은 시계)
-                self._cache.memo(key, result, predttl(result.get("base_date"), datetime.now()))
+                result = await loop.run_in_executor(pool_exec, self.training, symbol)
+                # 다음 확정 일봉이 나올 때까지 캐시 (settled()와 같은 KST 시계)
+                self._cache.memo(key, result, predttl(result.get("base_date"), datetime.now(KST)))
                 return result
 
             # 완료 시 in-flight 해제 + 예외 회수 (대기자가 모두 취소된 뒤 실패해도 "never retrieved" 경고 없음)
@@ -676,8 +811,37 @@ class Predictor:
         except Exception as e:
             logger.warning(f"[{symbol}] 백그라운드 예측 시작 실패: {e!r}")
 
-# 모듈 레벨 인스턴스
-predictor = Predictor()
 
-# 하위 호환 별칭
-forecast = predictor.forecast
+# 지연 싱글턴 프록시 — 오프라인 CLI가 순수 함수(panel·trial 등)만 임포트할 때 Redis 연결·스레드풀 생성을 막음
+class _LazyPredictor:
+    def __init__(self) -> None:
+        object.__setattr__(self, "_inst", None)
+        object.__setattr__(self, "_lock", threading.Lock())
+
+    def _real(self) -> Predictor:
+        inst = object.__getattribute__(self, "_inst")
+        if inst is None:
+            with object.__getattribute__(self, "_lock"):
+                inst = object.__getattribute__(self, "_inst")
+                if inst is None:
+                    inst = Predictor()
+                    object.__setattr__(self, "_inst", inst)
+        return inst
+
+    def __getattr__(self, name: str):
+        return getattr(self._real(), name)
+
+    def __setattr__(self, name: str, value) -> None:
+        setattr(self._real(), name, value)
+
+    def __delattr__(self, name: str) -> None:
+        delattr(self._real(), name)
+
+
+# 모듈 레벨 지연 인스턴스
+predictor = _LazyPredictor()
+
+
+# 하위 호환 비동기 진입점
+async def forecast(symbol: str) -> dict:
+    return await predictor.forecast(symbol)

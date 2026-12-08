@@ -38,6 +38,12 @@ scorer.binding(kis)
 # 앱 시작/종료 시 KIS 클라이언트 및 봇 라이프사이클 관리
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # 매매 루프와 CPU 경합 방지 — 서버 기동 시에만 PyTorch 내부 스레드 1개로 제한 (오프라인 학습 CLI는 멀티코어 유지)
+    try:
+        import torch
+        torch.set_num_threads(1)
+    except Exception:
+        pass
     logger.info("Loading all stock listings")
     listing()
     sectors()

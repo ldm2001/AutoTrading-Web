@@ -140,6 +140,10 @@ export interface RecommendPrediction {
 	// 예측 기준 — 학습에 쓴 확정 일봉의 마지막 종가와 날짜(YYYY-MM-DD)
 	base_close: number;
 	base_date: string | null;
+	// 예측 출처·검증·매매 점수 반영 여부
+	source?: 'pooled' | 'per_symbol';
+	validated?: boolean;
+	applied?: boolean;
 }
 
 // 추천 종목
@@ -197,7 +201,7 @@ export interface PredictionPoint {
 	change_pct: number;
 }
 
-// 예측 결과 (메트릭 포함)
+// 예측 결과 (메트릭·출처·검증 여부 포함)
 export interface PredictionResult {
 	code: string;
 	name: string;
@@ -207,5 +211,8 @@ export interface PredictionResult {
 	// 예측 기준 — 학습에 쓴 확정 일봉의 마지막 종가와 날짜(YYYY-MM-DD)
 	base_close: number | null;
 	base_date: string | null;
+	// 예측 출처(pooled/per_symbol) 및 오프라인 홀드아웃 검증 통과 여부
+	source?: 'pooled' | 'per_symbol';
+	validated?: boolean;
 	status: string;
 }

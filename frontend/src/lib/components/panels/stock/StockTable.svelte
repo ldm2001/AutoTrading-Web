@@ -232,7 +232,7 @@
 			<div class="ai-title-wrap">
 					<span class="watchlist-title ai-title">AI 추천</span>
 					{#if $recommendRefreshing}
-						<span class="recommend-stage-badge pending">예측 계산중</span>
+						<span class="recommend-stage-badge pending">상세 분석중</span>
 					{/if}
 				</div>
 			<button class="refresh-btn" onclick={() => recq()} disabled={$recommendLoading}>
@@ -261,6 +261,8 @@
 								class="rec-pred-badge"
 								class:pred-up={rec.prediction.change_pct > 0}
 								class:pred-down={rec.prediction.change_pct < 0}
+								class:pred-ref={rec.prediction.applied === false}
+								title={rec.prediction.applied ? '검증 모델 예측 (점수 반영됨)' : '참고용 예측 (매매 점수 미반영)'}
 							>
 								{rec.prediction.change_pct > 0 ? "+" : ""}{rec.prediction.change_pct.toFixed(1)}%{rec.prediction.trend === "상승" ? "↑" : rec.prediction.trend === "하락" ? "↓" : "→"}
 							</span>
@@ -323,7 +325,14 @@
 			{#if rec.prediction}
 				{@const p = rec.prediction}
 				<div class="rec-modal-section">
-					<h4 class="rec-modal-section-title">AI Transformer 5일 예측</h4>
+					<h4 class="rec-modal-section-title">
+						AI Transformer 5일 예측
+						{#if p.applied === false}
+							<span class="rec-modal-pred-tag">참고용 · 점수 미반영</span>
+						{:else if p.source === 'pooled' && p.validated}
+							<span class="rec-modal-pred-tag verified">공용 검증 모델</span>
+						{/if}
+					</h4>
 					<div class="rec-modal-pred-row">
 						<!-- 등락률 기준은 예측이 출발한 확정 종가 (현재가는 위 시그널 줄) -->
 						<div class="rec-modal-pred-item">

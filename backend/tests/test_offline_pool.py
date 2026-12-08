@@ -162,6 +162,35 @@ class PoolTest(unittest.TestCase):
         self.assertIs(meta["validated"], False)
         self.assertIs(json.loads((self.out / META).read_text(encoding="utf-8"))["validated"], False)
 
+    # 프로덕션 재학습(--production) — 홀드아웃 표식 없으면 거부(종료코드 2), 표식 있으면 최신 일봉까지 학습하되 validated는 여전히 false
+    def testproduction(self):
+        marker_path = Path(self.tmp.name) / "holdout_used.json"
+        code, _, err = self.outcome(
+            ["--codes", "1,000002,000003", "--since", "2023-06-01", "--production",
+             "--as-of", "2026-01-20", "--marker", str(marker_path),
+             "--out", str(self.out), "--cache", str(self.cache)],
+            reader=Source(), epochs=1,
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("표식", err)
+        marker_path.write_text('{"ran_at": "2026-01-01"}', encoding="utf-8")
+        ufile = Path(self.tmp.name) / "codes.txt"
+        ufile.write_text("# 유니버스 파일\n1, 000002\n000003\n", encoding="utf-8")
+        src = Source()
+        code, out, _ = self.outcome(
+            ["--universe-file", str(ufile), "--since", "2023-06-01", "--production",
+             "--as-of", "2026-01-20", "--marker", str(marker_path),
+             "--out", str(self.out), "--cache", str(self.cache)],
+            reader=src, epochs=1,
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(all(c[2] == "2026-01-20" for c in src.calls))
+        meta = json.loads((self.out / META).read_text(encoding="utf-8"))
+        self.assertEqual(meta["mode"], "production")
+        self.assertEqual(meta["data"]["last"], "2026-01-20")
+        self.assertIs(meta["validated"], False)
+        self.assertIn("프로덕션 재학습", out)
+
 
 # 부르면 안 되는 학습 함수 자리
 def tripwire(*args, **kwargs):

@@ -109,6 +109,7 @@ services:
     env_file:
       - .env
     environment:
+      - TZ=Asia/Seoul
       - REDIS_URL=rediss://:${REDIS_PASSWORD:-changeme}@redis:6379/0
       - KAFKA_BOOTSTRAP=kafka:29092
       - ELASTICSEARCH_URL=https://elastic:${ELASTIC_PASSWORD:-changeme}@elasticsearch:9200
@@ -127,7 +128,7 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-    mem_limit: 1g
+    mem_limit: 2g
     cpus: 1.0
     networks:
       - backend

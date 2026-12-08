@@ -44,21 +44,29 @@ class MktTest(unittest.TestCase):
     def testunregyear(self):
         holidays_module._warned_years.clear()
         with self.assertLogs(holidays_module.logger, level="WARNING"):
-            self.assertTrue(mkt(date(2027, 7, 1)))
+            self.assertTrue(mkt(date(2028, 7, 3)))
         with self.assertNoLogs(holidays_module.logger, level="WARNING"):
-            self.assertTrue(mkt(date(2027, 7, 2)))
+            self.assertTrue(mkt(date(2028, 7, 4)))
 
     # 미등록 연도의 평일은 개장 유지 (휴장 간주로 바꾸면 손절 감시가 선다), 주말은 휴장
     def testunregday(self):
         self.assertTrue(mkt(date(2099, 1, 1)))
         self.assertFalse(mkt(date(2099, 1, 3)))
 
-    # 미등록 연도 — 올해, 12월이면 내년까지 (2027 등록 시 아래 두 기대값 갱신)
+    # 미등록 연도 — 올해, 12월이면 내년까지 (2027 등록 완료 → 2028부터 미등록)
     def testunregyears(self):
         unregistered = holidays_module.unregistered
         self.assertEqual(unregistered(date(2026, 11, 23)), [])
-        self.assertEqual(unregistered(date(2026, 12, 1)), [2027])
-        self.assertEqual(unregistered(date(2027, 1, 4)), [2027])
+        self.assertEqual(unregistered(date(2026, 12, 1)), [])
+        self.assertEqual(unregistered(date(2027, 1, 4)), [])
+        self.assertEqual(unregistered(date(2027, 12, 1)), [2028])
+        self.assertEqual(unregistered(date(2028, 1, 4)), [2028])
+
+    # 2027년 주요 휴장일 (설 대체·노동절 대체·제헌절 대체·추석·연말)
+    def test2027(self):
+        for month, day in ((1, 1), (2, 8), (2, 9), (5, 3), (7, 19), (9, 15), (12, 27), (12, 31)):
+            self.assertFalse(mkt(date(2027, month, day)), (month, day))
+        self.assertTrue(mkt(date(2027, 5, 4)))
 
 
 # S-07 — 가장 최근 확정 거래일(개장일 15:30 이후면 오늘, 아니면 직전 개장일)과 다음 개장일
@@ -195,6 +203,26 @@ class CalendarAlertTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(bot_module, "unregistered", boom):
             await self.cycle()
         self.assertTrue(any("자동매매 시작" in m for m in self.sent))
+
+    # 예측 프리워밍 — use_prediction=True일 때 하루 1회 미캐시 종목만 예약, False면 호출 없음
+    async def testwarmpred(self):
+        from config import settings
+        import service.ai.predict as predict_module
+
+        warmed: list[str] = []
+        self.bot.scan = lambda: ["005930", "000660"]
+        with mock.patch.object(settings, "use_prediction", False), \
+                mock.patch.object(predict_module.predictor, "cached", lambda s: None), \
+                mock.patch.object(predict_module.predictor, "warmup", warmed.append):
+            self.bot.warmpred(date(2026, 11, 30))
+        self.assertEqual(warmed, [])
+        with mock.patch.object(settings, "use_prediction", True), \
+                mock.patch.object(predict_module.predictor, "cached", lambda s: {"ok": 1} if s == "000660" else None), \
+                mock.patch.object(predict_module.predictor, "warmup", warmed.append):
+            self.bot.warmpred(date(2026, 11, 30))
+            self.bot.warmpred(date(2026, 11, 30))
+            self.bot.warmpred(date(2026, 12, 1))
+        self.assertEqual(warmed, ["005930", "005930"])
 
 
 if __name__ == "__main__":

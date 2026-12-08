@@ -222,6 +222,21 @@ class MainTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             options(["--rows", "r.csv", "--start", "2025-11-01", "--end", "2025-12-31", "--out", "o", "--final"])
 
+    # --daily-only — 15분봉이 없는 개발 구간에서도 일봉 근사 봉으로 주입 비교 가능 (HOLDOUT_START 이전만)
+    def testdailyonly(self):
+        empty_bars = Path(self.tmp.name) / "empty_bars"
+        source = Source()
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = main(["--rows", str(self.rows), "--start", "2025-10-01", "--end", "2025-12-31",
+                         "--out", str(self.out), "--bars", str(empty_bars), "--cache", str(self.cache),
+                         "--daily-only"], reader=source)
+        self.assertEqual(code, 0)
+        report = json.loads((self.out / "injection.json").read_text(encoding="utf-8"))
+        self.assertTrue(report["config"]["daily_only"])
+        self.assertEqual(len(report["results"]), 2)
+        self.assertTrue(all(end < HOLDOUT_START for _, _, end in source.calls))
+        self.assertIn("일봉 근사", (self.out / "injection.md").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

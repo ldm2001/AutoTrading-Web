@@ -244,7 +244,7 @@ class Scorer:
         return self.labscore(prediction, price)
 
     # 문 없는 Direction 규칙 — 서비스 코드는 pred(문 통과 뒤)로만 부름, 직접 부르는 것은 오프라인 하네스뿐 (tests/test_gate.py가 고정)
-    # 기준은 학습에 쓴 확정 일봉의 마지막 종가(base_close) — price는 호출 형태 유지용으로만 받음
+    # 기준은 학습에 쓴 확정 일봉의 마지막 종가(base_close), 장중 현재가가 이미 예측 목표를 돌파했으면 가산점 억제
     def labscore(self, prediction: dict | None, price: int | None = None) -> tuple[float, str]:
         if prediction is None:
             return 0, "예측 데이터 없음"
@@ -255,19 +255,28 @@ class Scorer:
         if not base:
             return 0, "예측 기준가 없음"
         last_close  = preds[-1]["close"]
-        change_pct  = (last_close - base) / base * 100
+        raw_pct     = preds[-1].get("change_pct")
+        change_pct  = float(raw_pct) if isinstance(raw_pct, (int, float)) else (last_close - base) / base * 100
         uptrend_cnt = 0
         prev        = base
         for p in preds:
             if p["close"] > prev:
                 uptrend_cnt += 1
             prev = p["close"]
-        # 방향성 필터: 강한 추세만 반영 (±3% 이상)
+        # 장중 이미 반영(priced-in) 가드 — KRX 가격제한폭(±35% 이내) 동일 스케일 현재가가 이미 목표에 도달했으면 0점
+        if price and price > 0:
+            intraday_pct = (price - base) / base * 100
+            if abs(intraday_pct) <= 35:
+                if change_pct > 1 and intraday_pct >= change_pct:
+                    return 0, f"방향 필터: 상승 목표 이미 반영 (현재 {intraday_pct:+.1f}% ≥ 예측 {change_pct:+.1f}%)"
+                if change_pct < -1 and intraday_pct <= change_pct:
+                    return 0, f"방향 필터: 하락 목표 이미 반영 (현재 {intraday_pct:+.1f}% ≤ 예측 {change_pct:+.1f}%)"
+        # 방향성 필터: 강한 추세만 반영 (±3% 이상, 상승 >= 3 / 하락 <= 2 대칭)
         if change_pct > 3 and uptrend_cnt >= 3:
             return W_PREDICT, f"방향 필터: 상승 +{change_pct:.1f}% (5일)"
         if change_pct > 1:
             return W_PREDICT * 0.5, f"방향 필터: 약상승 +{change_pct:.1f}%"
-        if change_pct < -3 and uptrend_cnt <= 1:
+        if change_pct < -3 and uptrend_cnt <= 2:
             return -W_PREDICT, f"방향 필터: 하락 {change_pct:.1f}% (5일)"
         if change_pct < -1:
             return -W_PREDICT * 0.5, f"방향 필터: 약하락 {change_pct:.1f}%"

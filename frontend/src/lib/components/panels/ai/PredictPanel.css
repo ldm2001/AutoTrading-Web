@@ -32,6 +32,27 @@
 	color: #9ca3af;
 }
 
+/* 모델 출처·검증 여부 배지 */
+.predict-source {
+	font-size: 0.6875rem;
+	font-weight: 600;
+	padding: 0.25rem 0.5rem;
+	border-radius: 0.25rem;
+	text-align: center;
+}
+
+.predict-source.verified {
+	background: rgba(16, 185, 129, 0.1);
+	color: #047857;
+	border: 1px solid rgba(16, 185, 129, 0.25);
+}
+
+.predict-source.unverified {
+	background: rgba(217, 119, 6, 0.08);
+	color: #b45309;
+	border: 1px solid rgba(217, 119, 6, 0.25);
+}
+
 /* Metrics */
 .predict-metrics {
 	display: flex;

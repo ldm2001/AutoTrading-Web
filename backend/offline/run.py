@@ -93,7 +93,8 @@ def digest(conf: dict, st: dict, verdict: dict, skipped: list[dict], elapsed: fl
         "",
         "| 항목 | 값 | 기준 | 결과 |",
         "|---|---|---|---|",
-        f"| rank IC 평균 / 표준편차 / t | {num(i['mean'])} / {num(i['std'])} / {num(i['t'], '{:.2f}')} "
+        f"| rank IC 평균 / 표준편차 / t (HAC) | {num(i['mean'])} / {num(i['std'])} / "
+        f"{num(i['t'], '{:.2f}')} ({num(i.get('t_hac'), '{:.2f}')}) "
         f"(날짜 {i['dates']}, 제외 {i['excluded']}) | t ≥ {rules.IC_T_MIN} | "
         f"{'통과' if verdict['checks']['ic'] else '실패'} — {verdict['notes']['ic']} |",
         f"| MAE 모델 / 0% 예측 / skill | {num(m['mae_model'])} / {num(m['mae_zero'])} / {num(m['skill'])} "

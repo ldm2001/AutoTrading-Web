@@ -141,7 +141,7 @@ class RecommendDirectionTest(RecommendBase):
 
 # M-01 — 추천 배지 등락률은 예측이 출발한 기준 종가 대비, 기준가·기준일 필드 추가 (기존 필드 유지)
 class BriefTest(unittest.TestCase):
-    # 평평한 예측 + 현재가 105,000 → 0% 보합
+    # 평평한 예측 + 현재가 105,000 → 0% 보합 + 출처·검증·점수 반영 여부 포함
     def testflat(self):
         self.assertEqual(stock_api.brief(105_000, PRED), {
             "current_price": 105_000,
@@ -150,7 +150,12 @@ class BriefTest(unittest.TestCase):
             "trend": "보합",
             "base_close": 100_000,
             "base_date": "2026-11-20",
+            "source": "per_symbol",
+            "validated": False,
+            "applied": False,
         })
+        applied = stock_api.brief(105_000, {**PRED, "source": "pooled", "validated": True}, applied=True)
+        self.assertEqual((applied["source"], applied["validated"], applied["applied"]), ("pooled", True, True))
 
     # 기준가 대비 +4% 예측은 현재가와 무관하게 +4% 상승
     def testrise(self):

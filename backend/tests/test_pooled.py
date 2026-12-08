@@ -421,10 +421,17 @@ class ProjectionTest(unittest.TestCase):
         self.assertIsNone(out["spec"])
         self.assertEqual(out["metrics"], {})
 
-    # 확정 일봉 200행 미만이면 예측하지 않음 (종목별 학습과 같은 기준), latest()는 마지막 seq행 (모자라면 ValueError)
+    # 확정 일봉 40행(WARM+seq) 미만이면 예측하지 않음, 40행 이상이면 추론 가능 · 40행 밖 과거 결손은 추론을 깨지 않음
     def testshort(self):
         with self.assertRaises(ValueError):
-            predict_module.projection(series(199), self.bundle)
+            predict_module.projection(series(39), self.bundle)
+        ok = predict_module.projection(series(40), self.bundle)
+        self.assertEqual(len(ok["predictions"]), SPEC["horizon"])
+        # 100일 전 과거 행에 결측이 있어도 최근 40행이 정상이면 추론 성공
+        dirty = self.df.copy()
+        dirty.iloc[10, dirty.columns.get_loc("Close")] = np.nan
+        self.assertEqual(predict_module.projection(dirty, self.bundle),
+                         predict_module.projection(self.df, self.bundle))
         feats = predict_module.features(self.df)
         np.testing.assert_array_equal(predict_module.latest(feats, SPEC["seq"]),
                                       feats.to_numpy(dtype=float)[-SPEC["seq"]:])
@@ -466,7 +473,27 @@ class ServingTest(unittest.TestCase):
         self.assertEqual(out, want)
         self.assertEqual((out["source"], out["validated"], out["spec"]), ("pooled", False, VERSION))
         self.assertEqual(p.cached("005930"), out)
-        self.assertEqual(predict_module._KEY, "pred:v4:")
+        self.assertEqual(predict_module._KEY, "pred:v5:")
+        self.assertIn(":pooled:", p.cachekey("005930"))
+
+    # 모델 지문 기반 캐시 키 격리 — validated 전환·가중치 교체·per_symbol↔pooled 전환 시 키가 달라져 옛 캐시를 쓰지 않음
+    def testcacheisolation(self):
+        p_per = self.rig()
+        k_per = p_per.cachekey("005930")
+        p_per._executor.shutdown(wait=True)
+        kit(self.folder, seed=0)
+        p_false = self.rig()
+        k_false = p_false.cachekey("005930")
+        p_false._executor.shutdown(wait=True)
+        variant(self.folder, validated=True)
+        p_true = self.rig()
+        k_true = p_true.cachekey("005930")
+        p_true._executor.shutdown(wait=True)
+        kit(self.folder, seed=1)
+        p_new = self.rig()
+        k_new = p_new.cachekey("005930")
+        p_new._executor.shutdown(wait=True)
+        self.assertEqual(len({k_per, k_false, k_true, k_new}), 4)
 
     # 공용 모델 없음·사양 불일치·손상 — 예외 없이 종목별 즉석 학습으로 (화면 표시용), core()와 같은 결과에 source·validated·spec
     def testfallback(self):

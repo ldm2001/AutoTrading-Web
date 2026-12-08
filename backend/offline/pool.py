@@ -16,11 +16,12 @@ import numpy as np
 import pandas as pd
 import torch
 
-from offline.daily import CACHE, history
+from offline.daily import CACHE, MARKER, history
 from offline.rules import HOLDOUT_START
 from service.ai.predict import (META, SPEC, WEIGHTS, artifact, fullmodel, inference, panel, projection, scorecard,
                                 trial)
 from service.ai.spec import PROFILE, VERSION
+from service.market.holidays import KST
 from service.market.stock_universe import NAMES
 
 # 공용 모델 시드 — 종목별 codeseed 대신 하나
@@ -36,6 +37,19 @@ _UNIVERSE = "NAMES에서 ETF 제외 — 지금 목록에 있는 종목만 모았
 # 대상 종목 — NAMES에서 ETF를 뺀 목록 (지금 목록에 있는 종목만 모으므로 상장폐지 종목이 빠짐 → 생존 편향)
 def universe() -> list[str]:
     return [code for code, name in NAMES.items() if not any(tag in name for tag in _ETF)]
+
+
+# 파일에서 종목 코드 읽기 — 줄바꿈·쉼표 구분, 공백·주석(#) 무시, 6자리 정규화·중복 제거
+def readcodes(path: str | Path) -> list[str]:
+    raw = Path(path).read_text(encoding="utf-8")
+    seen: dict[str, None] = {}
+    for line in raw.splitlines():
+        body = line.split("#", 1)[0]
+        for token in body.split(","):
+            code = token.strip()
+            if code:
+                seen[code.zfill(6)] = None
+    return list(seen)
 
 
 # 공용 학습 한 번 — 2단계 core()와 같은 순서: 데이터셋 → 검증으로 에폭 선택 → 검증 지표(재학습 전) → 전체 윈도우 재학습
@@ -65,6 +79,7 @@ def manifest(conf: dict, pack: dict, frames: dict, failed: list[dict]) -> dict:
     return {
         "version": VERSION,
         "spec": PROFILE,
+        "mode": conf.get("mode", "dev"),
         "validated": False,
         "created": datetime.now().isoformat(timespec="seconds"),
         "universe": _UNIVERSE,
@@ -181,14 +196,19 @@ class Checkpoint:
         return projection(window, self.bundle, label)
 
 
-# 명령행 인자 — --final은 두지 않는다
+# 명령행 인자 — 기본은 개발 구간 전용(HOLDOUT_START 전날 상한), 프로덕션 주기 재학습은 --production(홀드아웃 표식 필수)
 def options(argv: list[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(prog="offline.pool", description="공용 모델 오프라인 학습 (개발 구간 전용)")
+    ap = argparse.ArgumentParser(prog="offline.pool", description="공용 모델 오프라인 학습")
     ap.add_argument("--codes", default="", help="쉼표로 구분한 종목 코드 (기본: NAMES에서 ETF 제외)")
+    ap.add_argument("--universe-file", default=None, help="종목 코드 목록 파일 경로 (줄바꿈·쉼표 구분)")
     ap.add_argument("--since", default=SINCE, help=f"일봉 시작 (YYYY-MM-DD, 기본 {SINCE})")
     ap.add_argument("--train-end", default=None,
                     help="날짜 컷 — 학습 타깃이 이 날짜 전에 끝나고 검증은 이 날짜부터 (기본: 기준일 날짜의 뒤쪽 15%%)")
-    ap.add_argument("--val-end", default=None, help=f"일봉 끝 (기본 {HOLDOUT_START} 전날, 그 이후는 읽지 않음)")
+    ap.add_argument("--val-end", default=None, help=f"일봉 끝 (개발 모드 기본 {HOLDOUT_START} 전날)")
+    ap.add_argument("--production", action="store_true",
+                    help="홀드아웃 검증 완료 후 최신 데이터까지 프로덕션 재학습 (holdout_used.json 표식 필수, validated는 여전히 false)")
+    ap.add_argument("--as-of", default=None, help="--production 일봉 끝 날짜 (YYYY-MM-DD, 기본: 어제 KST)")
+    ap.add_argument("--marker", default=str(MARKER), help="홀드아웃 검증 표식 파일 경로")
     ap.add_argument("--out", required=True, help="결과 폴더")
     ap.add_argument("--cache", default=str(CACHE), help="일봉 캐시 폴더")
     return ap.parse_args(argv)
@@ -197,8 +217,10 @@ def options(argv: list[str] | None = None) -> argparse.Namespace:
 # 사람이 읽는 요약 — 윈도우 수와 날짜 수를 함께 (같은 날짜의 종목은 함께 움직여 독립 관측은 날짜 수에 가까움)
 def outline(conf: dict, pack: dict, failed: list[dict], elapsed: float) -> str:
     c, m = pack["counts"], pack["metrics"]
+    scope = (f"프로덕션 재학습 ({conf['val_end']}까지)" if conf.get("mode") == "production"
+             else f"개발 구간 ({HOLDOUT_START} 이전 행만 로드)")
     lines = [
-        f"공용 학습 — 개발 구간 ({HOLDOUT_START} 이전 행만 로드)",
+        f"공용 학습 — {scope}",
         f"- 종목 {len(pack['codes'])} (조회 실패 {len(failed)} · 건너뜀 {len(pack['skipped'])}) · "
         f"일봉 {conf['since']} ~ {conf['val_end']} · 컷 {pack['cut'].date()}",
         f"- 학습 윈도우 {c['train']['windows']:,} · 날짜 {c['train']['dates']:,}",
@@ -219,17 +241,37 @@ def main(argv: list[str] | None = None, *, reader=None, epochs: int = SPEC["epoc
     if (out / META).exists() or (out / WEIGHTS).exists():
         print(f"이미 모델이 있음: {out} — 다른 --out을 주거나 직접 지운 뒤 다시 실행", file=sys.stderr)
         return 2
-    codes = [c.strip().zfill(6) for c in a.codes.split(",") if c.strip()] or universe()
-    limit = (pd.Timestamp(HOLDOUT_START) - pd.Timedelta(days=1)).date()
-    val_end = min(pd.Timestamp(a.val_end).date(), limit) if a.val_end else limit
-    conf = {"since": a.since, "train_end": a.train_end, "val_end": str(val_end), "cache": a.cache, "out": a.out}
+    if a.as_of and not a.production:
+        print("--as-of는 --production과 함께만 씀", file=sys.stderr)
+        return 2
+    if a.production and not Path(a.marker).is_file():
+        print(f"프로덕션 재학습 거부: 홀드아웃 표식 없음 ({a.marker}) — 최종 판정 완료 후 실행", file=sys.stderr)
+        return 2
+    if a.codes and a.universe_file:
+        print("--codes와 --universe-file은 함께 쓰지 않음", file=sys.stderr)
+        return 2
+    if a.universe_file:
+        codes = readcodes(a.universe_file)
+    else:
+        codes = [c.strip().zfill(6) for c in a.codes.split(",") if c.strip()] or universe()
+    if a.production:
+        yesterday = (datetime.now(KST) - pd.Timedelta(days=1)).date()
+        val_end = pd.Timestamp(a.as_of or a.val_end).date() if (a.as_of or a.val_end) else yesterday
+        mode = "production"
+    else:
+        limit = (pd.Timestamp(HOLDOUT_START) - pd.Timedelta(days=1)).date()
+        val_end = min(pd.Timestamp(a.val_end).date(), limit) if a.val_end else limit
+        mode = "dev"
+    conf = {"mode": mode, "since": a.since, "train_end": a.train_end, "val_end": str(val_end),
+            "cache": a.cache, "out": a.out}
 
     t0 = time.time()
     frames: dict[str, pd.DataFrame] = {}
     failed: list[dict] = []
     for n, code in enumerate(codes, 1):
         try:
-            frames[code] = history(code, a.since, str(val_end), cache=a.cache, reader=reader, lookback=0)
+            frames[code] = history(code, a.since, str(val_end), cache=a.cache,
+                                   final=a.production, reader=reader, lookback=0)
         except Exception as e:
             failed.append({"code": code, "reason": f"{type(e).__name__}: {e}"})
         print(f"[{n}/{len(codes)}] {code} 일봉 {len(frames[code]) if code in frames else 0}행", flush=True)
