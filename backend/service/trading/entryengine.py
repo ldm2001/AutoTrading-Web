@@ -4,9 +4,10 @@ import logging
 import secrets
 from pathlib import Path
 from config import settings
+from service.market.holidays import clock
 from service.trading.regime import regime as mktregime
 from service.trading.research import wfin, wfverdict
-from service.trading.strategy import verdict
+from service.trading.strategy import poolgate, verdict
 
 logger = logging.getLogger(__name__)
 
@@ -20,9 +21,9 @@ class EntryEngine:
         self.notifier = notifier
         self.names = names
         self._last_regime_state: str | None = None
-        # 평가 기록 폴더(None이면 research/evals)와 시각 함수 — 테스트가 바꿈
+        # 평가 기록 폴더(None이면 research/evals)와 시각 함수(기본 = 한국 시각) — 테스트가 바꿈
         self.evals: Path | None = None
-        self.clock = datetime.datetime.now
+        self.clock = clock
         # 종목별 마지막으로 기록한 15분 구간 시작 시각
         self._slots: dict[str, datetime.datetime] = {}
 
@@ -101,13 +102,14 @@ class EntryEngine:
         keep_pending = False
         self.positions.pending_buys.add(sym)
         try:
-            # 예측 데이터 — 캐시만 사용 (학습을 기다리지 않음), 없으면 뒤에서 학습 시작하고 이번 평가는 예측 없이
+            # 예측 데이터 — 캐시만 사용 (예측을 기다리지 않음), 없으면 뒤에서 만들기 시작하고 이번 평가는 예측 없이
+            # 뒤에서 만드는 건 매매에 쓸 수 있는 공용 모델(poolgate 열림)이 읽혀 있을 때만 — 점수에 못 쓰는 종목별 즉석 학습을 스캔마다 돌리지 않음
             prediction = None
             if settings.use_prediction:
                 try:
                     from service.ai.predict import predictor
                     prediction = predictor.cached(sym)
-                    if prediction is None:
+                    if prediction is None and not poolgate():
                         predictor.warmup(sym)
                 except Exception as e:
                     logger.warning("Prediction cache lookup failed (%s): %s", sym, e)

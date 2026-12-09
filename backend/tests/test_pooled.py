@@ -17,9 +17,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import service.ai.predict as predict_module
 from config import Settings, settings
 from offline.pool import deposit
-from service.ai.spec import FEATURES, PROFILE, SPEC, VERSION
+from service.ai.spec import FEATURES, PROFILE, SPEC, VERSION, signature
 from service.trading import research
-from tests.test_predict import predrig
+from tests.test_predict import predrig, stoppage
 
 # 피클 실행 흔적 — weights_only 없이 읽으면 alarm()이 불림
 _HITS: list[str] = []
@@ -206,6 +206,20 @@ class PanelTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             predict_module.panel({"000009": series(30, seed=5)})
 
+    # 거래정지 행(평탄봉)이 기준일~타깃 5일에 걸린 윈도우는 공용 데이터셋에도 없음 — 정지 없는 종목은 216개 그대로, 40거래일 정지 종목은 171개
+    def teststop(self):
+        halted = stoppage(series(260, seed=2), 150, 190)
+        p = predict_module.panel({"000001": series(260, seed=1), "000002": halted})
+        full = p["tags"]["full"]
+        self.assertEqual(len(full[full["code"] == "000001"]), 216)
+        mine = full[full["code"] == "000002"]
+        self.assertEqual(len(mine), 171)
+        first, last = halted.index[150], halted.index[189]
+        self.assertTrue(((mine["tail"] < first) | (mine["base"] > last)).all())
+        self.assertEqual(len(p["xa"]), 216 + 171)
+        self.assertFalse((np.abs(p["ya"]).sum(axis=1) == 0).any())
+        self.assertEqual(p["skipped"], [])
+
 
 # 작은 공용 모델 폴더 — offline.pool.deposit()으로 씀 (서빙과 같은 형식), 메타는 필요한 최소 항목
 def kit(folder: Path, seed: int = 0) -> tuple[torch.nn.Module, dict]:
@@ -288,6 +302,14 @@ class ArtifactTest(unittest.TestCase):
         self.nothing()
         kit(self.folder)
         variant(self.folder, spec={**PROFILE, "seq": 30})
+        self.nothing()
+
+    # 학습 절차가 다른 모델 — 정지 윈도우 제외·재학습 주기 키(halt·sched)가 없던 옛 사양으로 만든 모델은
+    # 그 사양의 서명을 제대로 달고 있어도 쓰지 않음 (2026-12-01 이전에 학습한 공용 모델)
+    def testprocedure(self):
+        kit(self.folder)
+        old = {k: v for k, v in PROFILE.items() if k not in ("halt", "sched")}
+        variant(self.folder, version=signature(old), spec=old)
         self.nothing()
 
     # 해시 불일치 — 메타와 다른 가중치(교체 중 끊김·수동 복사 실수)

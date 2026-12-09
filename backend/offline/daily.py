@@ -3,6 +3,7 @@
 import datetime
 import json
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -16,6 +17,11 @@ CACHE = _RESEARCH / "cache"
 MARKER = _RESEARCH / "holdout_used.json"
 # 학습 창 — 배포 raw()와 같은 달력일 365일
 WINDOW = 365
+
+
+# 표식 기록 시각 — tz 없는 한국 시각, holidays.clock()과 같은 계산. service 패키지(설정 환경변수 필요)를 끌어오지 않으려고 여기 둠
+def clock() -> datetime.datetime:
+    return datetime.datetime.now(ZoneInfo("Asia/Seoul")).replace(tzinfo=None)
 
 
 # FDR 공개 일봉 (요청에는 종목 코드와 날짜만)
@@ -75,7 +81,7 @@ def marker(path: str | Path, conf: dict) -> Path:
         raise FileExistsError(f"최종 구간은 이미 사용됨: {path} (다시 보려면 이 파일을 지운 뒤 실행)")
     path.parent.mkdir(parents=True, exist_ok=True)
     row = {
-        "ran_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "ran_at": clock().isoformat(timespec="seconds"),
         "registered": REGISTERED,
         "holdout_start": HOLDOUT_START,
         "config": conf,

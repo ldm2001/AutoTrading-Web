@@ -120,20 +120,6 @@ def comparison(code: str, candles_15m: list[dict], daily: list[dict], table: dic
     }
 
 
-# 일봉 → 일봉 기반 근사 시뮬레이션 봉 ([start, end] & HOLDOUT_START 이전) — 15분봉이 없는 개발 구간 대안 비교용
-def dailyproxy(daily: list[dict], start: str, end: str) -> list[dict]:
-    begin, last = str(pd.Timestamp(start).date()), str(pd.Timestamp(end).date())
-    bars: list[dict] = []
-    for d in daily:
-        day = str(d.get("date", ""))[:10]
-        if begin <= day <= last and day < HOLDOUT_START:
-            bars.append({
-                "time": datetime.datetime.fromisoformat(f"{day} 15:00:00"),
-                "open": d["open"], "high": d["high"], "low": d["low"], "close": d["close"], "volume": d["volume"],
-            })
-    return bars
-
-
 # 명령행 인자 — --final은 두지 않는다
 def options(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="offline.injection", description="백테스트 예측 주입 비교 (개발 구간 전용)")
@@ -145,20 +131,17 @@ def options(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--bars", default=str(BARS), help="CandleStore 15분봉 폴더 (읽기만)")
     ap.add_argument("--cache", default=str(CACHE), help="일봉 캐시 폴더")
     ap.add_argument("--lag", type=int, default=1, help="예측 기준일 허용 경과 거래일 (기본 1 = 직전 거래일만)")
-    ap.add_argument("--daily-only", action="store_true",
-                    help="15분봉이 없는 개발 구간에서 일봉 근사 봉으로 주입 비교 (15분봉 FVG 대신 일봉 기준)")
     return ap.parse_args(argv)
 
 
 # 사람이 읽는 요약 (첫 줄 = 개발 구간)
 def overview(conf: dict, results: list[dict], skipped: list[dict]) -> str:
-    mode = "일봉 근사(--daily-only)" if conf.get("daily_only") else "15분봉(CandleStore)"
     lines = [
         f"개발 구간 — {conf['start']} ~ {conf['end']} ({HOLDOUT_START} 이전 행만 로드)",
         "",
         "# 백테스트 예측 주입 비교",
         "",
-        f"- 결과 표 {conf['rows']} · 봉 {mode} · lag {conf['lag']} · 설정 라이브 기본값(BacktestConfig) · 건너뜀 {len(skipped)}",
+        f"- 결과 표 {conf['rows']} · lag {conf['lag']} · 설정 라이브 기본값(BacktestConfig) · 건너뜀 {len(skipped)}",
         "",
         "| 종목 | 봉 | 주입된 날 | 거래 없음→있음 | 누적 % 없음→있음 | MDD % 없음→있음 | 진입 +/− |",
         "|---|---|---|---|---|---|---|",
@@ -180,24 +163,17 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
     table = forecasts(frame.to_dict("records"))
     codes = [c.strip().zfill(6) for c in a.codes.split(",") if c.strip()] or sorted(table)
     conf = {"rows": a.rows, "start": start, "end": end, "codes": codes, "lag": a.lag, "bars": a.bars,
-            "cache": a.cache, "holdout_start": HOLDOUT_START, "daily_only": bool(a.daily_only)}
+            "cache": a.cache, "holdout_start": HOLDOUT_START}
     results: list[dict] = []
     skipped: list[dict] = []
     for code in codes:
-        if a.daily_only:
-            daily = ohlc(history(code, start, end, cache=a.cache, reader=reader))
-            candles = dailyproxy(daily, start, end)
-            if len(candles) < 10:
-                skipped.append({"code": code, "reason": f"일봉 부족 ({len(candles)}개 < 10, {HOLDOUT_START} 이전만 읽음)"})
-                continue
-        else:
-            candles = minutes(a.bars, code, start, end)
-            if len(candles) < MIN_BARS:
-                skipped.append({"code": code, "reason": f"15분봉 부족 ({len(candles)}개 < {MIN_BARS}, "
-                                                        f"{HOLDOUT_START} 이전만 읽음)"})
-                continue
-            daily = ohlc(history(code, start, end, cache=a.cache, reader=reader))
-        results.append(comparison(code, candles, daily, table.get(code, {}), lag=a.lag))
+        candles_15m = minutes(a.bars, code, start, end)
+        if len(candles_15m) < MIN_BARS:
+            skipped.append({"code": code, "reason": f"15분봉 부족 ({len(candles_15m)}개 < {MIN_BARS}, "
+                                                    f"{HOLDOUT_START} 이전만 읽음)"})
+            continue
+        daily = ohlc(history(code, start, end, cache=a.cache, reader=reader))
+        results.append(comparison(code, candles_15m, daily, table.get(code, {}), lag=a.lag))
         print(f"{code} 비교 완료", flush=True)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)

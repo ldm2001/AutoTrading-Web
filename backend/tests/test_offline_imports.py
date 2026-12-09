@@ -51,6 +51,13 @@ class BoundaryTest(unittest.TestCase):
                        if m in ("service", "main", "api") or m.startswith(("service.kis", "api."))}
                 self.assertEqual(bad, set())
 
+    # 규칙·지표·일봉 모듈은 service를 아예 임포트하지 않음 — service 패키지(설정 환경변수·데이터 폴더 생성)를 끌어오지 않고 읽고 검증할 수 있게
+    def testleaf(self):
+        for name in ("rules.py", "metrics.py", "daily.py"):
+            with self.subTest(name=name):
+                bad = {m for m in modules(_BACKEND / "offline" / name) if m == "service" or m.startswith("service.")}
+                self.assertEqual(bad, set())
+
     # 검사기 자체가 임포트를 찾아내는지 (빈 검사로 초록이 되지 않게)
     def testscanner(self):
         self.assertGreater(len(sources()), 30)

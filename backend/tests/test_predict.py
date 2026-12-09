@@ -288,6 +288,59 @@ class FeatTest(unittest.TestCase):
         fout = predict_module.features(flat)
         self.assertEqual(fout["rsi"].iloc[-1], 0.0)
 
+    # 정지일 표 — 거래량 0·시가·고가·저가 0·종가 양수인 행만 참 (거래량만 0인 정상 가격 행은 아님), features()가 평탄봉으로 고치는 바로 그 행
+    def testhalts(self):
+        import pandas as pd
+
+        df = stoppage(frame(60), 40, 43)
+        df.iloc[50, df.columns.get_loc("Volume")] = 0.0
+        mask = predict_module.halts(df)
+        self.assertTrue(mask.index.equals(df.index))
+        self.assertEqual(mask.dtype, bool)
+        self.assertEqual(list(df.index[mask.to_numpy()]), list(df.index[40:43]))
+        out = predict_module.features(df)
+        for day in df.index[40:43]:
+            self.assertEqual((out.loc[day, "range"], out.loc[day, "body"]), (0.0, 0.0))
+        # 뒤섞인 입력은 날짜순으로 정리
+        back = predict_module.halts(df.iloc[::-1])
+        self.assertTrue(back.index.equals(df.index))
+        self.assertEqual(list(back.to_numpy()), list(mask.to_numpy()))
+        # 같은 날짜가 겹치면 마지막 행 기준 (features()와 같은 정리) — 색인에 겹침이 남지 않음
+        normal = frame(60).iloc[[41]]
+        first = predict_module.halts(pd.concat([df.iloc[:41], normal, df.iloc[41:]]))
+        last = predict_module.halts(pd.concat([df.iloc[:42], normal, df.iloc[42:]]))
+        self.assertTrue(first.index.equals(df.index))
+        self.assertTrue(last.index.equals(df.index))
+        self.assertTrue(bool(first[df.index[41]]))
+        self.assertFalse(bool(last[df.index[41]]))
+        # 필수 열이 없으면 features()와 같은 ValueError
+        with self.assertRaises(ValueError):
+            predict_module.halts(df.drop(columns=["Volume"]))
+
+    # 정지일 다섯 조건을 하나씩 — 하나라도 어긋난 행(고가·저가·시가만 양수, 거래량 있음, 종가 0)은 정지일이 아니고 features()는 ValueError
+    def testrows(self):
+        zero = {"Volume": 0.0, "Open": 0.0, "High": 0.0, "Low": 0.0}
+        for label, cols, halt in (
+            ("high", {"Volume": 0.0, "Open": 0.0, "Low": 0.0}, False),
+            ("low", {"Volume": 0.0, "Open": 0.0, "High": 0.0}, False),
+            ("open", {"Volume": 0.0, "High": 0.0, "Low": 0.0}, False),
+            ("volume", {"Open": 0.0, "High": 0.0, "Low": 0.0}, False),
+            ("close", zero | {"Close": 0.0}, False),
+            ("halt", zero, True),
+        ):
+            with self.subTest(row=label):
+                df = frame(60)
+                close = float(df["Close"].iloc[50])
+                for col, value in ({"Open": close, "High": close, "Low": close, "Close": close, "Volume": 5000.0} | cols).items():
+                    df.iloc[50, df.columns.get_loc(col)] = value
+                self.assertEqual(bool(predict_module.halts(df)[df.index[50]]), halt)
+                if halt:
+                    out = predict_module.features(df)
+                    self.assertEqual((out.loc[df.index[50], "range"], out.loc[df.index[50], "body"]), (0.0, 0.0))
+                else:
+                    with self.assertRaises(ValueError):
+                        predict_module.features(df)
+
     # 극단값 z-score 클리핑 (±SPEC["clip"])
     def testclip(self):
         import numpy as np
@@ -408,6 +461,21 @@ def mutant(df):
     for col, k in (("Open", 1.5), ("High", 1.5), ("Low", 1.5), ("Close", 1.5), ("Volume", 7.0)):
         out.iloc[189:, out.columns.get_loc(col)] *= k
     return out
+
+# 네이버·FDR식 거래정지 행을 넣은 사본 — first ~ last−1번째 행의 시가·고가·저가·거래량 0, 종가는 정지 직전 종가 그대로
+def stoppage(df, first: int, last: int):
+    out = df.copy()
+    for col in ("Open", "High", "Low", "Volume"):
+        out.iloc[first:last, out.columns.get_loc(col)] = 0.0
+    out.iloc[first:last, out.columns.get_loc("Close")] = float(out["Close"].iloc[first - 1])
+    return out
+
+# 코사인 감쇠 학습률 (닫힌 꼴) — 주기가 total 에폭일 때 n번째 에폭(0부터)에 쓰는 값: lr에서 0.1×lr까지
+def rate(n: int, total: int) -> float:
+    import math
+
+    top = predict_module.SPEC["lr"]
+    return top * 0.1 + top * 0.9 * (1 + math.cos(math.pi * n / total)) / 2
 
 # 고정 시각을 돌려주는 시계 (predict_module.datetime 자리)
 def clock(now: datetime):
@@ -726,6 +794,88 @@ class WindowTest(unittest.TestCase):
             span_days = (feats.index[e + 5] - feats.index[e]).days
             self.assertLessEqual(span_days, predict_module._MAX_SPAN_DAYS)
 
+    # 정지 행(네이버·FDR식 평탄봉)은 날짜가 이어져 공백 검사에 안 걸림 — 기준일이나 타깃 5일에 정지 행이 있는 윈도우는 표본에서 제외
+    # 40거래일 정지(원자료 150~189행 = 피처 130~169행)면 끝 행 125~169의 45개가 빠지고, 타깃이 전부 0인 윈도우가 남지 않음
+    def teststop(self):
+        import numpy as np
+        import pandas as pd
+
+        df = stoppage(frame(260), 150, 190)
+        # 같은 날짜가 겹친 원자료(정지일 한 줄 중복)도 같은 결과
+        twice = pd.concat([df.iloc[:161], df.iloc[160:]])
+        for label, data in (("plain", df), ("twice", twice)):
+            with self.subTest(data=label):
+                s = predict_module.samples(data, 20, 5)
+                dates, ends = s["feats"].index, s["ends"]
+                self.assertEqual(list(dates[130:170]), list(df.index[150:190]))
+                self.assertEqual([int(e) for e in ends], list(range(19, 125)) + list(range(170, 235)))
+                self.assertEqual((len(s["X"]), len(s["y"])), (171, 171))
+                self.assertFalse((np.abs(s["y"]).sum(axis=1) == 0).any())
+                # 끝 행이 띄엄띄엄해도 purge는 그대로 — 학습 타깃 마지막 날 < 컷 = 검증 첫 윈도우의 기준일
+                self.assertEqual((s["ntr"], s["v0"]), (141, 146))
+                self.assertLess(dates[ends[s["ntr"] - 1] + 5], s["cut"])
+                self.assertEqual(s["cut"], dates[ends[s["v0"]]])
+
+    # windows(halt=) — 정지 표를 주면 기준일~타깃 horizon일(기본 5일)에 정지 행이 있는 윈도우만 빠짐 (표를 안 주면 그대로), 표는 피처 날짜에 맞춰 읽고 없는 날짜는 정지 아님
+    def testmask(self):
+        import numpy as np
+        import pandas as pd
+
+        df = stoppage(frame(120), 60, 100)
+        feats = predict_module.features(df)
+        nfeat = len(predict_module.FEATURES)
+        _, y, ends = predict_module.windows(feats, df["Close"], 20, 5)
+        self.assertEqual([int(e) for e in ends], list(range(19, 95)))
+        self.assertEqual(int((np.abs(y).sum(axis=1) == 0).sum()), 36)
+        mask = pd.Series(False, index=df.index)
+        mask.iloc[60:100] = True
+        want = list(range(19, 35)) + list(range(80, 95))
+        # 전체 날짜 표 · 정지일만 거꾸로 적은 표
+        for label, halt in (("full", mask), ("sparse", mask[mask].iloc[::-1])):
+            with self.subTest(halt=label):
+                X, y, ends = predict_module.windows(feats, df["Close"], 20, 5, halt=halt)
+                self.assertEqual([int(e) for e in ends], want)
+                self.assertEqual((X.shape, y.shape), ((31, 20, nfeat), (31, 5)))
+                self.assertFalse((np.abs(y).sum(axis=1) == 0).any())
+                for i in (0, 15, 16, 30):
+                    np.testing.assert_allclose(X[i], feats.to_numpy()[ends[i] - 19: ends[i] + 1])
+        # 같은 날짜가 겹친 표는 마지막 줄 기준 (종가와 같은 정리) — 마지막 정지일(원자료 99행 = 피처 79행)을 False로 덮으면 그 하루만 풀림
+        twice = pd.concat([mask.iloc[:100], pd.Series([False], index=[df.index[99]]), mask.iloc[100:]])
+        _, _, ends = predict_module.windows(feats, df["Close"], 20, 5, halt=twice)
+        self.assertEqual([int(e) for e in ends], list(range(19, 35)) + list(range(79, 95)))
+        # horizon=3이면 정지 검사도 기준일~타깃 3일 — 사양 기본값(5일)으로 검사하면 끝 행 35·36이 잘못 빠짐
+        _, y, ends = predict_module.windows(feats, df["Close"], 20, 3, halt=mask)
+        self.assertEqual([int(e) for e in ends], list(range(19, 37)) + list(range(80, 97)))
+        self.assertEqual(y.shape, (35, 3))
+        # 전 구간 정지면 빈 결과 (예외 없음)
+        X, y, ends = predict_module.windows(feats, df["Close"], 20, 5, halt=pd.Series(True, index=df.index))
+        self.assertEqual((X.shape, y.shape, len(ends)), ((0, 20, nfeat), (0, 5), 0))
+
+    # windows(halt=) — 정지 표 색인이 피처 색인과 다른 종류(정수·문자열 날짜·시간대 다름)면 ValueError
+    # (그대로 맞추면 날짜가 하나도 안 맞아 전부 '정지 아님'이 되고, 정지 윈도우가 조용히 학습에 남음)
+    def testmismatch(self):
+        import pandas as pd
+
+        df = stoppage(frame(120), 60, 100)
+        feats = predict_module.features(df)
+        mask = pd.Series(False, index=df.index)
+        mask.iloc[60:100] = True
+        for label, halt in (
+            ("int", pd.Series(mask.to_numpy(), index=range(len(df)))),
+            ("text", pd.Series(mask.to_numpy(), index=df.index.strftime("%Y-%m-%d"))),
+            ("tz", mask.tz_localize("Asia/Seoul")),
+        ):
+            with self.subTest(halt=label):
+                with self.assertRaises(ValueError):
+                    predict_module.windows(feats, df["Close"], 20, 5, halt=halt)
+        # 피처 쪽만 시간대가 있어도 거부, 둘 다 같은 시간대면 그대로 동작
+        local = feats.tz_localize("Asia/Seoul")
+        close = df["Close"].tz_localize("Asia/Seoul")
+        with self.assertRaises(ValueError):
+            predict_module.windows(local, close, 20, 5, halt=mask)
+        _, _, ends = predict_module.windows(local, close, 20, 5, halt=mask.tz_localize("Asia/Seoul"))
+        self.assertEqual([int(e) for e in ends], list(range(19, 35)) + list(range(80, 95)))
+
 # 2-2 — 검증 손실은 샘플 수로 가중한 평균 (배치 평균의 평균이 아님, M-09)
 class LossTest(unittest.TestCase):
     def testweighted(self):
@@ -740,6 +890,19 @@ class LossTest(unittest.TestCase):
         got = predict_module.valloss(torch.nn.Flatten(), loader, criterion)
         want = criterion(torch.tensor(X, dtype=torch.float32).flatten(1), torch.tensor(y, dtype=torch.float32)).item()
         self.assertAlmostEqual(got, want, places=5)
+
+    # 학습 손실 — 5일 예측이면 날짜별 가중 (1, 0.75, 0.75, 1, 1.5)를 평균 1로 맞춰 곱한 Huber, 다른 길이면 균등(보통 Huber와 같음)
+    def testhorizon(self):
+        import torch
+
+        loss = predict_module.HorizonHuber(5)
+        self.assertEqual([round(float(w), 4) for w in loss.weights], [1.0, 0.75, 0.75, 1.0, 1.5])
+        zero = torch.zeros(1, 5)
+        first, last = torch.tensor([[0.1, 0.0, 0.0, 0.0, 0.0]]), torch.tensor([[0.0, 0.0, 0.0, 0.0, 0.1]])
+        self.assertAlmostEqual(float(loss(zero, first)), 0.5 * 0.1 ** 2 / 5, places=7)
+        self.assertAlmostEqual(float(loss(zero, last)) / float(loss(zero, first)), 1.5, places=5)
+        x, y = torch.zeros(2, 3), torch.tensor([[0.1, -0.2, 0.3], [0.0, 0.5, -2.0]])
+        self.assertAlmostEqual(float(predict_module.HorizonHuber(3)(x, y)), float(torch.nn.HuberLoss()(x, y)), places=6)
 
 # 2-2 — 에폭 수는 검증으로 고르고, 전체 윈도우(학습+검증)로 그 에폭 수만큼 같은 시드로 다시 학습해 예측
 class RefitTest(unittest.TestCase):
@@ -783,6 +946,56 @@ class RefitTest(unittest.TestCase):
         self.assertEqual(len(losses), 3)
         self.assertEqual(passes.count(145), 3)
         self.assertEqual(passes.count(176), losses.index(min(losses)) + 1)
+
+    # 재학습은 에폭을 고를 때와 같은 코사인 주기(최대 에폭 6)를 따름 — 고른 3에폭의 학습률이 첫 학습의 앞 3에폭과 같음
+    # (재학습 에폭 수를 주기로 쓰면 같은 3에폭 동안 학습률이 훨씬 빨리 떨어져, 검증으로 고른 에폭 수의 뜻이 달라짐)
+    def testschedule(self):
+        import numpy as np
+
+        rates: list[tuple[int, float]] = []
+        epoch = predict_module.epoch
+        script = iter([3.0, 2.0, 1.0, 1.5, 1.6, 1.7])
+
+        def recorder(model, loader, optimizer, *args):
+            rates.append((len(loader.dataset), optimizer.param_groups[0]["lr"]))
+            return epoch(model, loader, optimizer, *args)
+
+        with mock.patch.object(predict_module, "epoch", recorder), \
+                mock.patch.object(predict_module, "valloss", lambda *args: next(script)):
+            self.p.core(frame(220), seed=5, epochs=6)
+        tried = [lr for n, lr in rates if n == 145]
+        refit = [lr for n, lr in rates if n == 176]
+        self.assertEqual((len(tried), len(refit)), (6, 3))
+        np.testing.assert_allclose(tried, [rate(n, 6) for n in range(6)], rtol=1e-9)
+        np.testing.assert_allclose(refit, tried[:3], rtol=1e-9)
+
+    # 주기는 재학습 에폭 수보다 짧아지지 않음 — total 2로 4에폭을 돌려도 주기 4로 내려가기만 함 (주기 2면 3에폭째부터 다시 오름)
+    def testcycle(self):
+        import numpy as np
+
+        rates: list[float] = []
+        epoch = predict_module.epoch
+
+        def recorder(model, loader, optimizer, *args):
+            rates.append(optimizer.param_groups[0]["lr"])
+            return epoch(model, loader, optimizer, *args)
+
+        rng = np.random.default_rng(11)
+        x, y = rng.normal(size=(40, 20, 13)), rng.normal(size=(40, 5))
+        with mock.patch.object(predict_module, "epoch", recorder):
+            predict_module.fullmodel(x, y, 5, 4, 20, total=2)
+        np.testing.assert_allclose(rates, [rate(n, 4) for n in range(4)], rtol=1e-9)
+
+    # 주기(total)는 생략할 수 없음 — 빠뜨리면 조용히 다른 주기로 학습하는 대신 TypeError
+    def testtotal(self):
+        import numpy as np
+
+        rng = np.random.default_rng(11)
+        x, y = rng.normal(size=(40, 20, 13)), rng.normal(size=(40, 5))
+        with self.assertRaises(TypeError):
+            predict_module.fullmodel(x, y, 5, 1, 20)
+        with self.assertRaises(TypeError):
+            predict_module.fullmodel(x, y, 5, 1, 20, 6)
 
     # 지표는 재학습 전 모델, 예측은 재학습 모델 — 재학습 모델이 0을 내면 지표는 그대로, 종가 = 기준가
     def testbefore(self):
@@ -836,12 +1049,16 @@ class ConfigTest(unittest.TestCase):
             torch.testing.assert_close(m(x), want)
 
     # 지연 프록시 — 생성만으로는 Predictor/TTLCache를 만들지 않음 (오프라인 CLI 임포트 사이드 이펙트 차단)
+    # 처음 쓸 때 한 번 만들고, 그 뒤로는 같은 인스턴스 (real()이 돌려주는 것)
     def testlazyproxy(self):
         with mock.patch.object(predict_module, "Predictor") as spy:
-            proxy = predict_module._LazyPredictor()
+            proxy = predict_module.LazyPredictor()
             self.assertEqual(spy.call_count, 0)
             _ = proxy.bundle
             self.assertEqual(spy.call_count, 1)
+            self.assertIs(proxy.real(), spy.return_value)
+            self.assertEqual(spy.call_count, 1)
+        self.assertIsInstance(predict_module.predictor, predict_module.LazyPredictor)
 
     # core()는 AdamW(lr 1e-3, weight_decay 1e-2)·HuberLoss·배치 32로 학습
     def testoptim(self):

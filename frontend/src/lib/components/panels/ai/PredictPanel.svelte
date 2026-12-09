@@ -1,6 +1,6 @@
 <script lang="ts">
 	// 예측 패널 — Transformer 5일 종가 예측 (기준 종가 대비 누적 수익률)
-	import { prediction, predictionError, predictionLoading, predq, skillnote } from '$lib/stores/predict';
+	import { badge, prediction, predictionError, predictionLoading, predq, skillnote } from '$lib/stores/predict';
 	import { selectedStock } from '$lib/stores/stocks';
 	import './PredictPanel.css';
 
@@ -20,18 +20,8 @@
 	const baseDate = $derived($prediction?.base_date ?? '');
 	// 0% 예측 대비 개선율 — 0 이하면 기준선(변화 없음 예측)보다 나쁨
 	const skill = $derived(skillnote($prediction?.metrics?.skill));
-	// 모델 출처·검증 배지 — 미검증·즉석 학습 결과를 실전 검증 모델과 명확히 구분
-	const sourceBadge = $derived.by(() => {
-		const p = $prediction;
-		if (!p) return null;
-		if (p.source === 'pooled' && p.validated === true) {
-			return { text: '공용 검증 모델', verified: true };
-		}
-		if (p.source === 'pooled') {
-			return { text: '공용 모델 · 미검증 (매매 미반영)', verified: false };
-		}
-		return { text: '종목별 즉석 학습 · 참고용 (매매 미반영)', verified: false };
-	});
+	// 모델 출처·검증 배지 — 문구와 색(tone) 판정은 스토어의 badge (검증 모델이라도 매매 점수의 문이 닫혀 있으면 사유 표시)
+	const sourceBadge = $derived(badge($prediction));
 
 	// 원화 콤마 포맷
 	function won(n: number): string {
@@ -69,7 +59,7 @@
 	{:else if $prediction && $prediction.code === $selectedStock && $prediction.predictions.length > 0}
 		<!-- 응답 종목이 지금 선택 종목일 때만 그림 (다른 종목의 예측 표시 방지) -->
 		{#if sourceBadge}
-			<div class="predict-source" class:verified={sourceBadge.verified} class:unverified={!sourceBadge.verified}>
+			<div class="predict-source {sourceBadge.tone}">
 				{sourceBadge.text}
 			</div>
 		{/if}

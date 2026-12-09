@@ -118,6 +118,44 @@ class WalkTest(unittest.TestCase):
         self.assertEqual(reasons, {("2025-05-15", "거래 없음"), ("2025-06-05", "목표 기간이 데이터 밖")})
         self.assertEqual(len([r for r in table if r["code"] == "000001"]), len(_CUTS))
 
+    # 평가 표본(전체 표)은 거래정지로 거르지 않음 — 기준일·목표 기간에 정지 행(거래량 0·시가·고가·저가 0)이 있어도 그 컷을 그대로 채점
+    # (정지 제외는 학습·검증 윈도우에만 — 목표 기간의 정지는 기준일에 알 수 없고, 빼면 skill·적중률이 한쪽으로 유리해짐, rules.py)
+    # 기준일 정지는 행에 표식(halted)만 남김 — 그 표식으로 뺀 제외 표는 전체 표 판정에 더하기만 함 (개정 ③)
+    def testhalt(self):
+        df = self.frames["000002"].astype(float)
+        # 정지 ① 05-09 ~ 05-14 (4거래일) ② 06-05 하루 — 종가는 정지 직전 종가 그대로
+        for first, last in (("2025-05-09", "2025-05-14"), ("2025-06-05", "2025-06-05")):
+            halt = (df.index >= first) & (df.index <= last)
+            df.loc[halt, ["Open", "High", "Low", "Volume"]] = 0.0
+            df.loc[halt, "Close"] = float(df["Close"][df.index < first].iloc[-1])
+        self.frames["000002"] = df
+        rec = Recorder()
+        table, skipped = self.result(rec)
+        self.assertEqual(skipped, [])
+        self.assertEqual([r["base_date"] for r in table if r["code"] == "000002"], _CUTS)
+        self.assertEqual([r["base_date"] for r in table if r["code"] == "000001"], _CUTS)
+        self.assertEqual(len(rec.calls), len(_CUTS) * 2)
+        # 목표일이 정지일인 컷(05-29 → 06-05)도 원자료 종가(정지 직전 종가) 그대로 채점
+        r = next(r for r in table if r["code"] == "000002" and r["base_date"] == "2025-05-29")
+        self.assertEqual(r["target_date"], "2025-06-05")
+        self.assertAlmostEqual(r["actual_close"], float(df.loc["2025-06-04", "Close"]))
+        # 기준일 거래정지 표식 (개정 ③ 제외 표용) — 기준일 봉만 봄(예측 시점에 알 수 있는 것)
+        # 06-05 컷만 True, 정지가 목표 기간에만 낀 컷(05-08 → 05-15, 05-29 → 06-05)은 False
+        flags = {(r["code"], r["base_date"]): r["halted"] for r in table}
+        self.assertEqual({k for k, v in flags.items() if v}, {("000002", "2025-06-05")})
+        self.assertTrue(all(type(v) is bool for v in flags.values()), flags)
+
+    # 거래정지 판정에 필요한 열이 없는 종목도 채점은 그대로 — 표식만 None(알 수 없음 = 제외 표에도 남김)과 로그 한 줄
+    # (--final은 표식을 남긴 뒤 한 번만 돌므로, 정지 표식 계산 하나로 결과 없이 끝나면 안 됨)
+    def testcolumns(self):
+        self.frames["000002"] = self.frames["000002"].drop(columns=["Volume"])
+        lines: list[str] = []
+        table, skipped = self.result(Recorder(), log=lines.append)
+        self.assertEqual(skipped, [])
+        self.assertEqual([r["halted"] for r in table if r["code"] == "000002"], [None] * len(_CUTS))
+        self.assertEqual([r["halted"] for r in table if r["code"] == "000001"], [False] * len(_CUTS))
+        self.assertTrue(any("000002" in s and "거래정지 표식" in s for s in lines), lines)
+
 
 if __name__ == "__main__":
     unittest.main()

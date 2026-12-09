@@ -1,12 +1,11 @@
 # AI 분석 파이프라인 오케스트레이터
 import asyncio
 import logging
-from datetime import date
 from service.kis import kis, NAMES, ALL_STOCKS
 from service.ai.gemini import gemini
 from service.ai import news
 from service.market import indicators
-from service.market.holidays import mkt
+from service.market.holidays import clock, mkt
 from service.infra.ttl_cache import TTLCache
 
 logger = logging.getLogger(__name__)
@@ -119,7 +118,8 @@ class AIPipeline:
                 "total_profit_loss": int(evaluation.get("evlu_pfls_smtl_amt", "0")),
                 "cash_balance":      cash,
             }
-            today = date.today()
+            # 리포트의 '오늘'과 개장 여부는 한국 날짜 기준
+            today = clock().date()
             return await gemini.report(
                 trades, portfolio, market,
                 today_str=today.strftime("%Y-%m-%d (%A)"),

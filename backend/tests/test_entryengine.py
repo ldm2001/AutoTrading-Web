@@ -17,6 +17,7 @@ import service.trading.research as research_module
 from service.ai.predict import Predictor
 from service.infra.ttl_cache import TTLCache
 from service.trading.entryengine import EntryEngine
+from tests.test_gate import poolstub
 
 
 # 알림 스텁
@@ -171,6 +172,7 @@ _PRED = {
 
 
 # M-03 — 플래그 True에서 봇은 학습을 기다리지 않는다 (캐시만 사용, 없으면 뒤에서 학습)
+# A-6 — 뒤에서 예측을 만들어 두는 건 매매에 쓸 수 있는 공용 모델이 읽혀 있을 때만
 class EntryForecastTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self._evaluate = entry_module.verdict
@@ -189,6 +191,9 @@ class EntryForecastTest(unittest.IsolatedAsyncioTestCase):
         self.fits: list[str] = []
         with mock.patch.object(TTLCache, "conn", lambda self: None):
             self.p = Predictor()
+        # 지금 읽힌 공용 모델 — 기본은 검증된 모델 (None이면 없음, 예외면 확인 실패)
+        self.pool: object = poolstub()
+        self.p.bundle = self.probe
 
         # gate가 열릴 때까지 막히는 가짜 학습 (최대 2초)
         def trainer(symbol, *_a, **_k):
@@ -205,6 +210,12 @@ class EntryForecastTest(unittest.IsolatedAsyncioTestCase):
             p.start()
         self.e = EntryEngine(BrokerStub(), PositionStub(), JournalStub(), NotifierStub(), {})
 
+    # 지금 읽힌 공용 모델 (self.pool이 예외면 확인 실패)
+    def probe(self):
+        if isinstance(self.pool, Exception):
+            raise self.pool
+        return self.pool
+
     # 남은 학습을 풀고 끝날 때까지 대기
     async def asyncTearDown(self) -> None:
         self.gate.set()
@@ -217,6 +228,7 @@ class EntryForecastTest(unittest.IsolatedAsyncioTestCase):
         for p in self._patches:
             p.stop()
         self.p._executor.shutdown(wait=True)
+        self.p._infer_executor.shutdown(wait=True)
         entry_module.verdict = self._evaluate
         entry_module.wfin = self._wfin
         settings.use_prediction = self._flag
@@ -279,6 +291,49 @@ class EntryForecastTest(unittest.IsolatedAsyncioTestCase):
             await self.quick()
         self.assertEqual(self.seen, [None])
         self.assertTrue(any("cache down" in m for m in logs.output), logs.output)
+
+    # A-6 — 매매에 쓸 수 없는 공용 모델(없음·검증 전·사양 다름)이면 캐시에 없어도 뒤에서 학습·추론을 시작하지 않음
+    async def testnopool(self):
+        settings.use_prediction = True
+        cases = {
+            "없음": None,
+            "검증 전": poolstub(validated=False),
+            "사양 다름": poolstub(version="v1-000000000000"),
+        }
+        for label, bundle in cases.items():
+            with self.subTest(label):
+                self.seen.clear()
+                self.pool = bundle
+                await self.quick()
+                self.assertEqual(self.seen, [None])
+                self.assertEqual(len(self.p._bg), 0)
+                await asyncio.sleep(0.05)
+                self.assertEqual(self.fits, [])
+                self.assertEqual(self.p._inflight, {})
+
+    # A-6 — 공용 모델이 닫혀 있어도 캐시에 있는 예측은 그대로 평가에 넘김 (점수에 쓸지는 평가 쪽 문이 정함), 뒤 작업만 없음
+    async def testcacheonly(self):
+        settings.use_prediction = True
+        self.pool = None
+        warmed: list[str] = []
+        with mock.patch.object(self.p, "cached", lambda _s: _PRED), \
+                mock.patch.object(self.p, "warmup", warmed.append):
+            await self.quick()
+        self.assertEqual(self.seen, [_PRED])
+        self.assertEqual(warmed, [])
+
+    # A-6 — 공용 모델 확인이 실패하면 경고 + 뒤 작업 없이 prediction=None으로 평가 계속
+    async def testpoolfault(self):
+        settings.use_prediction = True
+        self.pool = RuntimeError("disk gone")
+        warmed: list[str] = []
+        with mock.patch.object(self.p, "cached", lambda _s: None), \
+                mock.patch.object(self.p, "warmup", warmed.append), \
+                self.assertLogs(entry_module.logger, level="WARNING") as logs:
+            await self.quick()
+        self.assertEqual(self.seen, [None])
+        self.assertEqual(warmed, [])
+        self.assertTrue(any("disk gone" in m for m in logs.output), logs.output)
 
 
 # 관망 평가 스텁 — 팩터 이름·점수·사유 포함
@@ -460,6 +515,16 @@ class EntryLedgerTest(unittest.IsolatedAsyncioTestCase):
             await e.ent("005930", 10_000)
         files = sorted(p.relative_to(base).as_posix() for p in base.rglob("*") if p.is_file())
         self.assertEqual(files, ["evals/2026-11-24.jsonl"])
+
+    # 시각 함수를 바꾸지 않으면 한국 시각(clock) — 기록의 time과 파일 날짜가 그 시각을 따름
+    async def testkst(self):
+        at = datetime.datetime(2026, 12, 7, 9, 30, 15)
+        entry_module.verdict = holdsig()
+        with mock.patch.object(entry_module, "clock", lambda: at):
+            e = EntryEngine(BrokerStub(), PositionStub(), JournalStub(), NotifierStub(), {})
+            e.evals = self.root
+            await e.ent("005930", 10_000)
+        self.assertEqual([r["time"] for r in lines(self.root, "2026-12-07")], ["2026-12-07T09:30:15"])
 
 
 if __name__ == "__main__":

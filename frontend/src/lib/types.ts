@@ -214,5 +214,9 @@ export interface PredictionResult {
 	// 예측 출처(pooled/per_symbol) 및 오프라인 홀드아웃 검증 통과 여부
 	source?: 'pooled' | 'per_symbol';
 	validated?: boolean;
+	// 매매 점수의 문 — ''=열림(Direction 팩터에 반영), 그 밖의 문자열=닫힌 사유, 필드가 없으면 모름
+	gate?: string;
+	// 같은 판정의 불리언(gate === '') — 화면 배지는 gate를 읽음
+	trading_enabled?: boolean;
 	status: string;
 }

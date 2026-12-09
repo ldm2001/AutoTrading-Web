@@ -109,3 +109,43 @@ test('skillnote marks zero or negative improvement over the zero-change forecast
 	assert.deepEqual(store.skillnote(null), { text: '-', worse: false });
 	assert.deepEqual(store.skillnote(Number.NaN), { text: '-', worse: false });
 });
+
+// 배지가 읽는 응답 필드(source·validated·gate)를 덧붙인 본문 — 형식이 어긋난 값도 넣어 봄
+function sample(extra: Record<string, unknown>) {
+	return { ...body('005930', 100_000), ...extra } as Parameters<typeof store.badge>[0];
+}
+
+test('badge sets apart a validated pooled model whose trade gate is closed and shows the closing reason', () => {
+	assert.equal(typeof store.badge, 'function', 'badge 없음');
+	const open = { text: '공용 검증 모델', tone: 'verified' };
+	const fresh = { text: '공용 모델 · 미검증 (매매 미반영)', tone: 'unverified' };
+	const local = { text: '종목별 즉석 학습 · 참고용 (매매 미반영)', tone: 'unverified' };
+
+	// 문 열림('') — 검증 모델 표시 그대로
+	assert.deepEqual(store.badge(sample({ source: 'pooled', validated: true, gate: '' })), open);
+	// 문 닫힘 — 플래그뿐 아니라 어떤 사유든 '매매 미반영'과 그 사유를 같이 표시
+	for (const why of ['예측 연동 꺼짐', '공용 모델 사양 불일치', '공용 모델 확인 실패']) {
+		assert.deepEqual(store.badge(sample({ source: 'pooled', validated: true, gate: why })), {
+			text: `공용 검증 모델 (매매 미반영 · ${why})`,
+			tone: 'held'
+		});
+	}
+	// gate가 없거나(옛 응답) 문자열이 아니면 닫힘으로 단정하지 않음
+	assert.deepEqual(store.badge(sample({ source: 'pooled', validated: true })), open);
+	assert.deepEqual(store.badge(sample({ source: 'pooled', validated: true, gate: null })), open);
+	assert.deepEqual(store.badge(sample({ source: 'pooled', validated: true, gate: false })), open);
+	// 문자열이 아닌 참 값(true·1·객체)도 닫힘으로 단정하지 않음 — 빈 문자열 검사만으로 바꾸면 여기서 걸림
+	for (const gate of [true, 1, {}]) {
+		assert.deepEqual(store.badge(sample({ source: 'pooled', validated: true, gate })), open, `gate=${JSON.stringify(gate)}`);
+	}
+	// 미검증·즉석 학습은 문 사유와 무관하게 기존 문구 (validated는 정확히 true일 때만 검증)
+	assert.deepEqual(store.badge(sample({ source: 'pooled', validated: false, gate: '검증 전 예측' })), fresh);
+	assert.deepEqual(store.badge(sample({ source: 'pooled', validated: 'true', gate: '' })), fresh);
+	assert.deepEqual(store.badge(sample({ source: 'pooled', gate: '' })), fresh);
+	assert.deepEqual(store.badge(sample({ source: 'per_symbol', validated: false, gate: '예측 연동 꺼짐' })), local);
+	assert.deepEqual(store.badge(sample({ source: 'per_symbol', validated: true, gate: '' })), local);
+	assert.deepEqual(store.badge(sample({})), local);
+	// 예측이 없으면 배지도 없음
+	assert.equal(store.badge(null), null);
+	assert.equal(store.badge(undefined), null);
+});

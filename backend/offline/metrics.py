@@ -1,17 +1,15 @@
-# 오프라인 지표 — 수익률 MAE·skill, 부호 적중률(비교 기준 2개), 날짜별 rank IC(HAC 보정), Direction 구간표, 사전 등록 판정
+# 오프라인 지표 — 수익률 MAE·skill, 부호 적중률(비교 기준 2개), 날짜별 rank IC(HAC 보정), Direction 구간표, 사전 등록 판정(개정 ③ 제외 표 포함)
 import math
 
 import numpy as np
 import pandas as pd
 
-from offline.rules import BUCKET_MIN_N, HIT_ABS_PCT, IC_MIN_NAMES, IC_T_MIN, SKILL_MIN
+from offline.rules import BUCKET_MIN_N, HIT_ABS_PCT, HIT_MIN_N, IC_HAC_LAG, IC_MIN_NAMES, IC_T_MIN, SKILL_MIN
 
 # Direction 점수 구간 (Scorer.pred가 내는 값)
 BUCKETS = (-10, -5, 0, 5, 10)
 # 적중률 95% 구간의 z
 _Z = 1.96
-# 적중률 판정 최소 표본 수 (소표본 우연 통과 방지)
-HIT_MIN_N = 20
 
 
 # 채점 가능한 행 — 예측·실제 5일 수익률이 모두 있는 것
@@ -67,7 +65,7 @@ def hits(table: list[dict], threshold: float = HIT_ABS_PCT) -> dict:
 
 
 # Newey-West(HAC) 자기상관 보정 t-통계량 — 국면 군집에 의한 IC t-값 과대추정 완화
-def hact(vals: pd.Series, max_lag: int = 2) -> float | None:
+def hact(vals: pd.Series, max_lag: int = IC_HAC_LAG) -> float | None:
     n = len(vals)
     if n < 2:
         return None
@@ -84,7 +82,8 @@ def hact(vals: pd.Series, max_lag: int = 2) -> float | None:
         weight = 1.0 - k / (lags + 1)
         cov = float(np.dot(u[k:], u[:-k]) / n)
         long_run += 2.0 * weight * cov
-    # 소표본에서 음수/과소 분산이 나오면 일반 표본 분산으로 보수적 하한 적용
+    # 음수·과소 장기 분산의 하한 = 표본 분산의 절반 — t_hac는 일반 t의 √2배까지 커질 수 있다
+    # (보수적 하한이 아니므로 판정은 judgment에서 min(t, t_hac)로 한다)
     adj_var = max(long_run * (n / (n - 1)), sample_var * 0.5)
     return mean / math.sqrt(adj_var / n)
 
@@ -111,7 +110,7 @@ def ic(table: list[dict], min_names: int = IC_MIN_NAMES) -> dict:
     mean = float(vals.mean()) if n else None
     std = float(vals.std(ddof=1)) if n >= 2 else None
     t = mean / (std / math.sqrt(n)) if n >= 2 and std and std > 0 else None
-    t_hac = hact(vals) if t is not None else None
+    t_hac = hact(vals, IC_HAC_LAG) if t is not None else None
     return {"dates": n, "mean": mean, "std": std, "t": t, "t_hac": t_hac, "min_names": min_names,
             "excluded": len(excluded), "series": series, "excluded_dates": excluded}
 
@@ -137,10 +136,20 @@ def judgment(st: dict, *, overlap: bool = False) -> dict:
     checks: dict[str, bool] = {}
     notes: dict[str, str] = {}
 
-    t = st["ic"].get("t_hac") if "t_hac" in st["ic"] else st["ic"]["t"]
+    # IC — 일반 t와 HAC t 중 작은 값으로 판정 (rules.py 개정). 둘 중 하나라도 없거나(키 없는 옛 표 포함) NaN·무한대면 판정 불가 → 실패
+    plain = st["ic"]["t"]
+    robust = st["ic"].get("t_hac")
+    ok = all(v is not None and math.isfinite(v) for v in (plain, robust))
+    t = min(plain, robust) if ok else None
     checks["ic"] = t is not None and t >= IC_T_MIN
-    notes["ic"] = (f"판정 불가: 유효 날짜 {st['ic']['dates']}개 (날짜당 {IC_MIN_NAMES}종목 이상, 2개 이상·분산 > 0 필요)"
-                   if t is None else f"t={t:.2f} (기준 ≥ {IC_T_MIN})")
+    if plain is None:
+        notes["ic"] = f"판정 불가: 유효 날짜 {st['ic']['dates']}개 (날짜당 {IC_MIN_NAMES}종목 이상, 2개 이상·분산 > 0 필요)"
+    elif robust is None:
+        notes["ic"] = f"판정 불가: t={plain:.2f}인데 HAC t 없음"
+    elif not ok:
+        notes["ic"] = f"판정 불가: t={plain:.2f} · t_HAC={robust:.2f} (유한한 값이 아님)"
+    else:
+        notes["ic"] = f"t={plain:.2f} · t_HAC={robust:.2f} → 판정값 {t:.2f} (기준 ≥ {IC_T_MIN})"
 
     skill = st["mae"]["skill"]
     checks["skill"] = skill is not None and skill > SKILL_MIN
@@ -168,3 +177,23 @@ def judgment(st: dict, *, overlap: bool = False) -> dict:
         notes["overlap"] = "컷 간격 < 5거래일 — 블록이 겹쳐 판정 무효 (주입용 표 생성 전용)"
     return {"pass": passed, "checks": checks, "notes": notes,
             "message": "PASS" if passed else "Direction 효과 0 고정"}
+
+
+# 기준일에 거래정지였던 컷을 뺀 표 (rules.py 개정 ③) — 표식이 True인 행만 뺌, None(알 수 없음)·표식 없는 옛 행은 남김
+def tradables(table: list[dict]) -> list[dict]:
+    return [r for r in table if r.get("halted") is not True]
+
+
+# 개정 ③ 판정 — 전체 표 판정(judgment 그대로)과 기준일 정지 제외 표 판정이 모두 통과해야 PASS
+# 제외 표는 더하기만 하고 전체 표를 바꿔 끼우지 않음 → 통과가 쉬워지는 경우 없음. tradable = 제외 표의 판정 전체
+def ruling(full: dict, spare: dict, *, overlap: bool = False) -> dict:
+    head = judgment(full, overlap=overlap)
+    rest = judgment(spare, overlap=overlap)
+    dropped = full["rows"] - spare["rows"]
+    failed = [k for k, ok in rest["checks"].items() if not ok] + (["컷 겹침"] if overlap else [])
+    note = (f"통과 — 기준일 정지 {dropped}행 제외" if rest["pass"]
+            else f"실패 — {', '.join(failed)} (기준일 정지 {dropped}행 제외)")
+    passed = head["pass"] and rest["pass"]
+    return {"pass": passed, "checks": {**head["checks"], "tradable": rest["pass"]},
+            "notes": {**head["notes"], "tradable": note},
+            "message": "PASS" if passed else "Direction 효과 0 고정", "tradable": rest}

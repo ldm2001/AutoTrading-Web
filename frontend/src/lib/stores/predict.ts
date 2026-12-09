@@ -18,6 +18,27 @@ export function skillnote(skill: number | null | undefined): { text: string; wor
 	return { text: `${pct > 0 ? '+' : ''}${pct.toFixed(1)}%`, worse: skill <= 0 };
 }
 
+// 모델 출처·검증 배지 — 미검증·즉석 학습 결과를 실전 검증 모델과 구분
+// 검증 모델이라도 매매 점수의 문(gate)이 닫혀 있으면 닫힌 사유와 함께 '매매 미반영' (플래그 꺼짐·사양 불일치·공용 모델 없음 등)
+// tone = 배지 색: verified(검증 + 문 열림 또는 모름) · held(검증됐지만 문 닫힘) · unverified(미검증·즉석 학습)
+// gate가 없거나 문자열이 아니면(옛 서버 응답·형식 어긋남) 닫힘으로 단정하지 않고 기존 표시 유지 — 배지는 모델 설명일 뿐 매매 반영은 서버 문(predgate)이 정함
+// (predmark는 '점수 반영'을 직접 말하는 표시라 모르면 참고용으로 닫음 — 두 함수의 방향이 다른 건 의도)
+export function badge(
+	p: Pick<PredictionResult, 'source' | 'validated' | 'gate'> | null | undefined
+): { text: string; tone: 'verified' | 'held' | 'unverified' } | null {
+	if (!p) return null;
+	if (p.source === 'pooled' && p.validated === true) {
+		if (typeof p.gate === 'string' && p.gate !== '') {
+			return { text: `공용 검증 모델 (매매 미반영 · ${p.gate})`, tone: 'held' };
+		}
+		return { text: '공용 검증 모델', tone: 'verified' };
+	}
+	if (p.source === 'pooled') {
+		return { text: '공용 모델 · 미검증 (매매 미반영)', tone: 'unverified' };
+	}
+	return { text: '종목별 즉석 학습 · 참고용 (매매 미반영)', tone: 'unverified' };
+}
+
 // 실패 응답 문구 — 서버 detail이 있으면 덧붙임
 async function reason(resp: Response): Promise<string> {
 	if (resp.status === 429) return '요청이 많습니다. 잠시 후 다시 시도하세요';

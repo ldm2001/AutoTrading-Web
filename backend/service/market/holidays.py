@@ -45,9 +45,14 @@ _KRX_HOLIDAYS: dict[int, set[tuple[int, int]]] = {
 
 _warned_years: set[int] = set()
 
+# 지금 한국 시각 — 컨테이너 시간대가 UTC여도 KST. tz 없는(naive) 값: 기존 코드가 naive 시각끼리 비교·기록하므로 형식은 그대로
+def clock() -> datetime:
+    return datetime.now(KST).replace(tzinfo=None)
+
+
 # 개장일 여부 (주말/휴장일 제외) — 미등록 연도는 주말만 체크하고 1회 경고
 def mkt(d: date | None = None) -> bool:
-    d = d or date.today()
+    d = d or clock().date()
     if d.weekday() >= 5:
         return False
     holidays = _KRX_HOLIDAYS.get(d.year)

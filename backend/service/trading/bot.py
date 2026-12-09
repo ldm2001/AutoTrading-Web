@@ -10,7 +10,8 @@ from service.trading.entryengine import EntryEngine
 from service.trading.journal import TradeJournal
 from service.trading.positionbook import PositionBook
 from service.trading.riskmonitor import RiskMonitor
-from service.market.holidays import mkt, unregistered
+from service.trading.strategy import poolgate
+from service.market.holidays import clock, mkt, unregistered
 from service.market.tick_queue import TickQueue, tick_q
 from service.trading.watchlist import symbols as watchsyms
 from service.infra.event_bus import bus
@@ -21,6 +22,8 @@ logger = logging.getLogger(__name__)
 _BACKOFF = (30, 120, 600)
 # 장마감 청산 잔여 재시도 간격 (초) — 15:15~15:20 창에서 최대 5회
 _EOD_RETRY = 60
+# 예측 프리워밍 실패 후 재시도 간격 (초) — 루프가 5초마다 돌아도 같은 경고를 쏟아내지 않음
+_WARM_RETRY = 600
 
 # Bot 클래스 — 매수/손절/익절/장마감 자동매매 루프
 class Bot:
@@ -51,8 +54,10 @@ class Bot:
         self._sell_next: datetime.datetime | None = None
         # 휴장일 미등록 경보를 마지막으로 검사한 날 — 재기동해도 같은 날 중복 경보 없음
         self._cal_day: datetime.date | None = None
-        # 예측 프리워밍을 마지막으로 예약한 날 — 장 시작 전 하루 1회
+        # 예측 프리워밍 예약을 끝낸 날 — 개장일 하루 1회 (실패한 날은 기록하지 않음)
         self._warm_day: datetime.date | None = None
+        # 예측 프리워밍 실패 뒤 다시 시도할 시각 (None이거나 지났으면 바로)
+        self._warm_next: datetime.datetime | None = None
 
     # 보유 포지션 상태 (PositionBook 위임 — 공개/테스트 호환)
     @property
@@ -95,8 +100,9 @@ class Bot:
         except Exception as e:
             logger.warning("Untracked holdings check failed: %s", e)
 
-        await self.calendar(datetime.date.today())
-        self.warmpred(datetime.date.today())
+        now = clock()
+        await self.calendar(now.date())
+        self.warmpred(now)
 
         await self.queue.boot()
 
@@ -203,22 +209,30 @@ class Bot:
         except Exception as e:
             logger.warning("Holiday table alert failed: %s", e)
 
-    # 장 시작 전 워치리스트 예측 프리워밍 — use_prediction=True일 때 하루 1회 비동기 예약 (첫 스캔 캐시 미스 방지)
-    def warmpred(self, today: datetime.date) -> None:
-        if not settings.use_prediction or today == self._warm_day:
+    # 장 시작 전 워치리스트 예측 프리워밍 — use_prediction=True·개장일에 하루 1회 비동기 예약 (첫 스캔 캐시 미스 방지)
+    # 매매에 쓸 수 있는 공용 모델(poolgate 열림)이 읽혀 있을 때만 — 없거나 검증 전이면 점수에 못 쓰는 종목별 즉석 학습을 줄줄이 돌리지 않음
+    # 예약을 끝낸 날만 기록: 문이 닫힌 날은 기록하지 않고, 실패하면 _WARM_RETRY초 뒤 처음부터 다시 (진행 중·최근 실패 종목은 warmup이 건너뜀)
+    def warmpred(self, now: datetime.datetime) -> None:
+        today = now.date()
+        if not settings.use_prediction or today == self._warm_day or not mkt(today):
             return
-        self._warm_day = today
+        if self._warm_next is not None and now < self._warm_next:
+            return
         try:
+            if poolgate():
+                return
             from service.ai.predict import predictor
             for sym in self.scan():
                 if predictor.cached(sym) is None:
                     predictor.warmup(sym)
+            self._warm_day = today
         except Exception as e:
+            self._warm_next = now + datetime.timedelta(seconds=_WARM_RETRY)
             logger.warning("Prediction pre-warm failed: %s", e)
 
-    # 장중 여부 (개장일 09:05~15:15) — KST 명시는 Phase 2에서
+    # 장중 여부 (개장일 09:05~15:15, 한국 시각)
     def hours(self) -> bool:
-        now = datetime.datetime.now()
+        now = clock()
         if not mkt(now.date()):
             return False
         t_start = now.replace(hour=9, minute=5, second=0, microsecond=0)
@@ -350,9 +364,9 @@ class Bot:
             self._soldout = False
             self._sell_next = None
 
-            # 메인 매매 루프
+            # 메인 매매 루프 — 시각은 한국 시각(clock) 하나로 (hours()·기동과 같은 시계)
             while self.running:
-                now = datetime.datetime.now()
+                now = clock()
                 t_start = now.replace(hour=9, minute=5, second=0, microsecond=0)
                 t_sell = now.replace(hour=15, minute=15, second=0, microsecond=0)
 
@@ -364,7 +378,7 @@ class Bot:
                     break
 
                 # 개장일 첫 루프에서 워치리스트 예측 프리워밍 (09:05 전 기동 시 첫 스캔 캐시 적중)
-                self.warmpred(now.date())
+                self.warmpred(now)
 
                 # 09:05 ~ 15:15
                 if t_start < now < t_sell:

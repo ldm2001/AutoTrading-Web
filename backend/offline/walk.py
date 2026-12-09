@@ -4,7 +4,7 @@ import time
 import pandas as pd
 
 from offline.daily import WINDOW
-from service.ai.predict import codeseed
+from service.ai.predict import codeseed, halts
 
 # 채점 거래일 — 배포 forecast_days와 같음
 HORIZON = 5
@@ -51,6 +51,16 @@ def rows(
     frames = {code: df[df.index <= pd.Timestamp(end)].sort_index() for code, df in frames.items()}
     calendar = pd.DatetimeIndex(sorted(set().union(*[set(df.index) for df in frames.values()])))
     schedule = cuts(calendar, start, end, step)
+    # 기준일 거래정지 표 (개정 ③ 제외 표용 표식) — 종목마다 한 번. 판정할 수 없으면(필수 열 부족 등) None = 알 수 없음(제외 표에도 남김)
+    # 표식 하나 때문에 실행이 멈추지 않게 함 — --final은 사용 표식을 남긴 뒤 한 번만 돈다
+    stops: dict[str, pd.Series | None] = {}
+    for code, df in frames.items():
+        try:
+            stops[code] = halts(df)
+        except Exception as e:
+            stops[code] = None
+            if log:
+                log(f"{code} 거래정지 표식 계산 불가 — 표식 없이 채점 ({type(e).__name__}: {e})")
     table: list[dict] = []
     skipped: list[dict] = []
     total = len(schedule) * len(frames)
@@ -98,6 +108,8 @@ def rows(
                 "val_mae": (result.get("metrics") or {}).get("mae"),
                 "train_rows": len(window),
                 "target_date": str(df.index[i + HORIZON].date()),
+                # 기준일 봉이 거래정지였는지 — 기준일 봉만 봄(예측 시점에 알 수 있는 것), 전체 표는 이 표식으로 거르지 않음
+                "halted": None if stops[code] is None else bool(stops[code].get(cut, False)),
             }
             table.append(row)
             if log:

@@ -103,17 +103,27 @@ def timebox(call, wait: float, name: str = "timebox"):
     return box["value"]
 
 
-# 일봉(Open·High·Low·Close·Volume) → 피처 13열 (FEATURES 순서, 앞 WARM행 버림, 각 행은 그날까지의 값만 씀)
-# KRX 거래정지일(Volume=0 & O=H=L=0 & Close>0)만 평탄봉으로 보정하고, 그 외 NaN·inf·정상일 0가는 ValueError
-def features(df: pd.DataFrame) -> pd.DataFrame:
+# 일봉 → 거래정지일 표 (bool, 날짜순·같은 날짜는 마지막 행) — 거래량 0 · 시가·고가·저가 0 · 종가 양수인 행, 필수 열이 없으면 ValueError
+# 네이버·FDR은 정지일을 이 꼴의 행으로 남겨 날짜가 끊기지 않음 — features()의 평탄봉 보정과 windows()의 윈도우 제외가 이 표 하나를 씀
+def halts(df: pd.DataFrame) -> pd.Series:
     missing = [c for c in ("Open", "High", "Low", "Close", "Volume") if c not in df.columns]
     if missing:
         raise ValueError(f"필수 컬럼 부족: {missing}")
     df = df.sort_index()
     df = df[~df.index.duplicated(keep="last")]
     o, hi, lo, c, v = (df[k].astype(float) for k in ("Open", "High", "Low", "Close", "Volume"))
+    return (v == 0) & (o == 0) & (hi == 0) & (lo == 0) & (c > 0)
+
+
+# 일봉(Open·High·Low·Close·Volume) → 피처 13열 (FEATURES 순서, 앞 WARM행 버림, 각 행은 그날까지의 값만 씀)
+# KRX 거래정지일(Volume=0 & O=H=L=0 & Close>0)만 평탄봉으로 보정하고, 그 외 NaN·inf·정상일 0가는 ValueError
+def features(df: pd.DataFrame) -> pd.DataFrame:
+    # 필수 열 검사는 halts()가 함 (없으면 ValueError)
+    halt = halts(df)
+    df = df.sort_index()
+    df = df[~df.index.duplicated(keep="last")]
+    o, hi, lo, c, v = (df[k].astype(float) for k in ("Open", "High", "Low", "Close", "Volume"))
     # KRX 거래정지일(거래량 0, 시·고·저 0, 종가 양수)은 전일 종가 기준 평탄봉으로 보정
-    halt = (v == 0) & (o == 0) & (hi == 0) & (lo == 0) & (c > 0)
     if halt.any():
         o  = o.where(~halt, c)
         hi = hi.where(~halt, c)
@@ -157,8 +167,10 @@ def features(df: pd.DataFrame) -> pd.DataFrame:
 
 # 피처 → 윈도우 (X: 끝 행까지 seq행, y: 끝 행 종가 대비 1~horizon일 뒤 종가의 누적 로그수익률, ends: 끝 행 번호)
 # close는 일봉 종가 — 피처 날짜로 맞춤, 비었거나 0 이하면 ValueError; 장기 거래정지 구간(달력일 > _MAX_SPAN_DAYS) 제외
-def windows(feats: pd.DataFrame, close: pd.Series, seq: int = SPEC["seq"],
-            horizon: int = SPEC["horizon"]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+# halt(halts()의 정지일 표)를 주면 기준일(끝 행)이나 타깃 horizon일에 정지 행이 있는 윈도우도 제외 (표 색인 종류가 피처와 다르면 ValueError)
+# — 날짜가 이어진 평탄봉은 달력 검사에 안 걸려, 빼지 않으면 타깃이 전부 0인 윈도우가 학습·검증에 들어감
+def windows(feats: pd.DataFrame, close: pd.Series, seq: int = SPEC["seq"], horizon: int = SPEC["horizon"],
+            halt: pd.Series | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     close = close.sort_index()
     close = close[~close.index.duplicated(keep="last")]
     close = close.reindex(feats.index).astype(float).to_numpy()
@@ -175,6 +187,17 @@ def windows(feats: pd.DataFrame, close: pd.Series, seq: int = SPEC["seq"],
         max_days = max(_MAX_SPAN_DAYS, horizon * 5)
         spans = (feats.index[ends + horizon] - feats.index[ends]).days
         ends = ends[spans <= max_days]
+    if halt is not None:
+        # 정지 표 색인은 피처 색인과 같은 종류(날짜 여부·시간대)여야 함 — 다르면 날짜가 하나도 안 맞아 전부 '정지 아님'이 되므로 거부
+        dated = isinstance(feats.index, pd.DatetimeIndex)
+        if isinstance(halt.index, pd.DatetimeIndex) != dated or (dated and halt.index.tz != feats.index.tz):
+            raise ValueError(f"정지 표 색인이 피처 색인과 다름: {type(halt.index).__name__}·{getattr(halt.index, 'tz', None)}")
+        # 정지 표를 피처 날짜에 맞춤 (표에 없는 날짜는 정지 아님) → 끝 행 ~ 끝 행 + horizon 사이 정지 행 수가 0인 윈도우만 남김
+        halt = halt.sort_index()
+        halt = halt[~halt.index.duplicated(keep="last")]
+        stop = halt.reindex(feats.index, fill_value=False).to_numpy(dtype=bool)
+        hits = np.concatenate([[0], np.cumsum(stop)])
+        ends = ends[hits[ends + horizon + 1] - hits[ends] == 0]
     if len(ends) == 0:
         return np.empty((0, seq, x.shape[1])), np.empty((0, horizon)), np.empty(0, dtype=int)
     X = np.stack([x[e - seq + 1: e + 1] for e in ends])
@@ -214,7 +237,7 @@ def zscore(x: np.ndarray, stats: dict) -> np.ndarray:
 # 반환: feats·X·y·ends(원본), ntr·v0(분할), cut(검증 첫 윈도우의 기준일), stats, xt·yt(학습), xv·yv(검증)
 def samples(df: pd.DataFrame, seq: int = SPEC["seq"], horizon: int = SPEC["horizon"]) -> dict:
     feats      = features(df)
-    X, y, ends = windows(feats, df["Close"], seq, horizon)
+    X, y, ends = windows(feats, df["Close"], seq, horizon, halt=halts(df))
     ntr, v0    = holdout(len(X), horizon)
     stats      = moments(feats.to_numpy(dtype=float)[: ends[ntr - 1] + 1], y[:ntr])
     xs, ys     = zscore(X, stats), y / stats["ysd"]
@@ -237,7 +260,7 @@ def panel(frames: dict, cut=None, seq: int = SPEC["seq"], horizon: int = SPEC["h
         df = frames[code]
         try:
             feats      = features(df)
-            X, y, ends = windows(feats, df["Close"], seq, horizon)
+            X, y, ends = windows(feats, df["Close"], seq, horizon, halt=halts(df))
         except ValueError as e:
             skipped.append({"code": code, "reason": str(e)})
             continue
@@ -362,7 +385,7 @@ class StockTransformer(nn.Module):
 
 
 # 지평선 가중 Huber 손실 — 1일차(단기 방향)·5일차(스윙/Rank IC) 비중 강화
-class _HorizonHuber(nn.Module):
+class HorizonHuber(nn.Module):
     def __init__(self, horizon: int):
         super().__init__()
         self.base = nn.HuberLoss(reduction="none")
@@ -409,7 +432,7 @@ def adamw(model: nn.Module):
     return torch.optim.AdamW(model.parameters(), lr=SPEC["lr"], weight_decay=SPEC["decay"])
 
 
-# 코사인 LR 스케줄러 — 에폭 수에 맞춰 lr → 0.1×lr로 완만히 감쇠
+# 코사인 LR 스케줄러 — rounds 에폭(주기)에 걸쳐 lr → 0.1×lr로 완만히 감쇠
 def cosine(optimizer, rounds: int):
     return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(rounds, 1), eta_min=SPEC["lr"] * 0.1)
 
@@ -423,7 +446,7 @@ def trial(xt: np.ndarray, yt: np.ndarray, xv: np.ndarray, yv: np.ndarray, seed: 
     val       = DataLoader(StockDataset(xv, yv), batch_size=SPEC["batch"])
     opt       = adamw(model)
     sched     = cosine(opt, epochs)
-    criterion = _HorizonHuber(yt.shape[-1])
+    criterion = HorizonHuber(yt.shape[-1])
     best, state, chosen, stale = float("inf"), None, 0, 0
     for n in range(1, epochs + 1):
         epoch(model, train, opt, criterion)
@@ -445,13 +468,16 @@ def trial(xt: np.ndarray, yt: np.ndarray, xv: np.ndarray, yv: np.ndarray, seed: 
     return model, chosen
 
 
-# 전체 윈도우(학습+검증)로 같은 시드에서 rounds 에폭 다시 학습 (조기 종료 없음, 코사인 감쇠)
-def fullmodel(x: np.ndarray, y: np.ndarray, seed: int, rounds: int, seq: int) -> nn.Module:
+# 전체 윈도우(학습+검증)로 같은 시드에서 rounds 에폭 다시 학습 (조기 종료 없음)
+# total은 에폭 수를 고를 때 trial()에 준 최대 에폭 수 — 같은 코사인 주기의 앞 rounds 에폭을 그대로 밟음
+# (주기를 rounds로 잡으면 같은 에폭 동안 학습률이 훨씬 빨리 떨어져, 검증으로 고른 에폭 수와 다른 학습이 됨)
+# 생략할 수 없는 키워드 인자 — 빠뜨린 호출이 조용히 다른 주기로 학습하지 않게 함, rounds가 더 크면 주기 = rounds
+def fullmodel(x: np.ndarray, y: np.ndarray, seed: int, rounds: int, seq: int, *, total: int) -> nn.Module:
     model     = network(seed, x.shape[-1], y.shape[-1], seq)
     loader    = DataLoader(StockDataset(x, y), batch_size=SPEC["batch"], shuffle=True)
     opt       = adamw(model)
-    sched     = cosine(opt, rounds)
-    criterion = _HorizonHuber(y.shape[-1])
+    sched     = cosine(opt, max(total, rounds))
+    criterion = HorizonHuber(y.shape[-1])
     for _ in range(rounds):
         epoch(model, loader, opt, criterion)
         sched.step()
@@ -720,10 +746,10 @@ class Predictor:
         truth   = s["y"][s["v0"]:, -1]
         metrics = scorecard(np.expm1(guess) * 100, np.expm1(truth) * 100)
 
-        # 재학습 — 전체 윈도우(학습+검증), 통계도 전체 윈도우의 입력 행·타깃으로 다시 계산, 같은 시드·고른 에폭 수
+        # 재학습 — 전체 윈도우(학습+검증), 통계도 전체 윈도우의 입력 행·타깃으로 다시 계산, 같은 시드·고른 에폭 수·같은 코사인 주기
         rows  = s["feats"].to_numpy(dtype=float)
         full  = moments(rows[: s["ends"][-1] + 1], s["y"])
-        final = fullmodel(zscore(s["X"], full), s["y"] / full["ysd"], seed, chosen, sequence_length)
+        final = fullmodel(zscore(s["X"], full), s["y"] / full["ysd"], seed, chosen, sequence_length, total=epochs)
         rets  = inference(final, zscore(latest(s["feats"], sequence_length), full)[None], full["ysd"])[0]
         if not np.isfinite(rets).all():
             raise ValueError(f"예측값이 유한하지 않음: {symbol}")
@@ -813,12 +839,12 @@ class Predictor:
 
 
 # 지연 싱글턴 프록시 — 오프라인 CLI가 순수 함수(panel·trial 등)만 임포트할 때 Redis 연결·스레드풀 생성을 막음
-class _LazyPredictor:
+class LazyPredictor:
     def __init__(self) -> None:
         object.__setattr__(self, "_inst", None)
         object.__setattr__(self, "_lock", threading.Lock())
 
-    def _real(self) -> Predictor:
+    def real(self) -> Predictor:
         inst = object.__getattribute__(self, "_inst")
         if inst is None:
             with object.__getattribute__(self, "_lock"):
@@ -829,17 +855,17 @@ class _LazyPredictor:
         return inst
 
     def __getattr__(self, name: str):
-        return getattr(self._real(), name)
+        return getattr(self.real(), name)
 
     def __setattr__(self, name: str, value) -> None:
-        setattr(self._real(), name, value)
+        setattr(self.real(), name, value)
 
     def __delattr__(self, name: str) -> None:
-        delattr(self._real(), name)
+        delattr(self.real(), name)
 
 
 # 모듈 레벨 지연 인스턴스
-predictor = _LazyPredictor()
+predictor = LazyPredictor()
 
 
 # 하위 호환 비동기 진입점

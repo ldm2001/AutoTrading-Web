@@ -26,7 +26,7 @@ from tests.test_predict import predrig
 # 호출을 기록하는 피처·윈도우·예측 입력 함수
 _TRACED = ("features", "windows", "latest")
 # service/ai/predict.py에만 있어야 하는 정의 — 피처·윈도우·분할·표준화·데이터셋·예측 입력·모델·추론
-_SHARED = ("features", "windows", "holdout", "moments", "zscore", "samples", "panel", "latest", "projection",
+_SHARED = ("features", "halts", "windows", "holdout", "moments", "zscore", "samples", "panel", "latest", "projection",
            "network", "inference", "StockTransformer")
 # service/ai/spec.py에만 있어야 하는 모듈 상수
 _CONSTANTS = ("SPEC", "FEATURES", "WARM", "REVISION", "PROFILE", "VERSION")
@@ -54,6 +54,12 @@ class SpecTest(unittest.TestCase):
         for k, v in self.spec.SPEC.items():
             with self.subTest(key=k):
                 self.assertEqual(p[k], v)
+        # 학습 절차도 사양의 일부 — 정지 윈도우 제외 규칙·재학습 학습률 주기 (바뀌면 버전이 달라져 옛 가중치를 쓰지 않음)
+        self.assertEqual(p["halt"], "skip-base-target")
+        self.assertEqual(p["sched"], "cosine-total")
+        # 사양 고유 키는 SPEC 키와 겹치지 않음 — 겹치면 뒤의 **SPEC이 조용히 덮어써 서명에서 사라짐
+        self.assertEqual(set(p) - set(self.spec.SPEC),
+                         {"revision", "features", "warm", "target", "scale", "head", "halt", "sched"})
 
     # 버전 = 사양의 서명 — 키 순서·JSON 왕복과 무관, 값이 하나라도 다르면 다름
     def testversion(self):
@@ -64,7 +70,8 @@ class SpecTest(unittest.TestCase):
         self.assertEqual(json.loads(json.dumps(p)), p)
         self.assertEqual(sig(json.loads(json.dumps(p))), self.spec.VERSION)
         changes = {"seq": 21, "horizon": 4, "d_model": 64, "revision": p["revision"] + 1,
-                   "features": list(reversed(p["features"])), "scale": "minmax"}
+                   "features": list(reversed(p["features"])), "scale": "minmax",
+                   "halt": "none", "sched": "cosine-rounds"}
         for k, v in changes.items():
             with self.subTest(key=k):
                 alt = copy.deepcopy(p)
@@ -122,6 +129,9 @@ class ShareTest(unittest.TestCase):
                         for key in ("seq", "horizon"):
                             if key in bound.arguments:
                                 self.assertEqual(bound.arguments[key], SPEC[key], f"{name} {key}")
+                        # 학습 윈도우는 어느 경로든 정지 표를 받아서 만듦 (종목별·공용이 같은 제외 규칙)
+                        if name == "windows":
+                            self.assertIsNotNone(bound.arguments.get("halt"), "windows halt")
 
     # 오프라인 학습·하네스가 쓰는 이름은 predict·spec 모듈의 바로 그 객체 — 종목별 하네스는 배포 core()를 그대로 부름
     def testidentity(self):

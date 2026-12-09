@@ -2,7 +2,10 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -112,6 +115,18 @@ class MarkerTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 marker(path, {"codes": ["000660"]})
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["config"]["codes"], ["005930"])
+
+    # 실행 시각은 한국 시각(clock), 초 단위
+    def teststamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "holdout_used.json"
+            with mock.patch.object(daily, "clock", lambda: datetime(2026, 12, 7, 9, 30, 15, 123456)):
+                marker(path, {"codes": ["005930"]})
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["ran_at"], "2026-12-07T09:30:15")
+        # clock()은 서버 시간대와 무관하게 tz 없는 한국 시각 (TZ=UTC 실행에서도)
+        now = daily.clock()
+        self.assertIsNone(now.tzinfo)
+        self.assertLess(abs(now - datetime.now(ZoneInfo("Asia/Seoul")).replace(tzinfo=None)), timedelta(seconds=5))
 
 
 if __name__ == "__main__":

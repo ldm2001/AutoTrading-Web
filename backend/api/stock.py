@@ -3,9 +3,8 @@ import asyncio
 import time
 import logging
 from fastapi import APIRouter, HTTPException
-from config import settings
 from service.kis import kis
-from service.trading.strategy import predgate, verdict
+from service.trading.strategy import poolgate, predgate, verdict
 from service.ai.predict import forecast, predictor
 from service.market.stock_universe import ALL_STOCKS, CODES, NAMES, search
 
@@ -171,24 +170,37 @@ async def screen() -> dict:
         if _stage1_job is task:
             _stage1_job = None
 
-# 2단계 백그라운드 — 전체 평가로 캐시 갱신 (예측 학습은 use_prediction일 때만)
+# 2단계 백그라운드 — 전체 평가로 캐시 갱신 (예측을 새로 받는 건 use_prediction + 공용 모델 문 열림일 때만)
 async def stage2(candidates: list[dict], generation: int) -> None:
     global _stage2_cache, _stage2_job
     task = asyncio.current_task()
     try:
         pred_sem = asyncio.Semaphore(3)
+        # 매매에 쓸 수 있는 공용 모델이 읽혀 있을 때(poolgate 열림 — 플래그 포함)만 forecast — 봇 진입·프리워밍과 같은 문
+        # 닫혔으면 forecast가 돌릴 종목별 즉석 학습은 문에서 늘 닫혀 점수에 못 씀 → 플래그 꺼짐과 같은 길, 확인 예외도 닫힘(경고)
+        try:
+            ready = not poolgate()
+        except Exception as e:
+            ready = False
+            logger.warning(f"Pool model check failed: {e}")
 
         # 2단계 예측 작업
         async def slot(item: dict) -> dict:
             async with pred_sem:
                 code = item["code"]
                 try:
-                    if settings.use_prediction:
+                    if ready:
                         pred  = await forecast(code)
                         result = await verdict(code, prediction=pred, fast=False)
-                        applied = pred is not None and not predgate(pred)
+                        # 반영 = 문이 열렸고(predgate "") 평가에 Direction 팩터가 실제로 들어감 — 평가 실패(팩터 빈 목록)는 반영 아님
+                        # 문이 열렸는데 답이 중립(0점)인 경우는 반영으로 둠 — 점수는 팩터 목록에 그대로 나가고 화면이 같이 보여 줌
+                        applied = (
+                            pred is not None
+                            and not predgate(pred)
+                            and any(f.get("name") == "Direction" for f in result["factors"])
+                        )
                     else:
-                        # 플래그 꺼짐 — 학습 없이 보강, 캐시 예측은 배지 표시 전용
+                        # 플래그 꺼짐·공용 모델 문 닫힘 — 학습 없이 보강, 캐시 예측은 배지 표시 전용
                         pred  = predictor.cached(code)
                         result = await verdict(code, prediction=None, fast=False)
                         applied = False

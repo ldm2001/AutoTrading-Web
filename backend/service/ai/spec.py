@@ -24,6 +24,9 @@ REVISION = 2
 
 # 사양 전체 — 공용 모델 메타에 그대로 저장하고, 서빙은 이것과 같을 때만 가중치를 씀
 # target: 끝 행 종가 대비 1~horizon일 뒤 종가의 누적 로그수익률 · scale: 피처 z-score(±clip), 타깃은 표준편차로만 나눔
+# 학습 절차 (2026-12-01 추가 — 식은 그대로라 REVISION은 두고, 이 값으로 그 전에 학습한 가중치를 거부)
+# halt: 기준일·타깃 구간에 거래정지 행이 있는 윈도우 제외 · sched: 재학습도 에폭 선택 때와 같은 최대 에폭 주기의 코사인 감쇠
+# 고유 키 이름은 SPEC 키와 겹치면 안 됨 — 뒤의 **SPEC이 덮어씀
 PROFILE = {
     "revision": REVISION,
     "features": list(FEATURES),
@@ -31,6 +34,8 @@ PROFILE = {
     "target": "cumlogret",
     "scale": "zscore-clip-x,sd-y",
     "head": "last+attn",
+    "halt": "skip-base-target",
+    "sched": "cosine-total",
     **SPEC,
 }
 

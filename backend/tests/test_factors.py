@@ -160,18 +160,35 @@ class DirectionBaseTest(unittest.TestCase):
                 self.assertEqual(score, 0)
                 self.assertIn("이미 반영", reason)
 
-    # 기준가 대비 −4% 연속 하락 예측 — 현재가가 목표가(96,000) 초과이면 −만점, 이미 목표 이하이면 0점
+    # '이미 반영' 가드는 같은 가격 스케일일 때만 — 기준가 대비 +35%(경계 포함)까지는 가드, +36%면 스케일이 다르다고 보고 규칙대로 +만점
+    def testscale(self):
+        s = Scorer()
+        closes = [100_800, 101_600, 102_400, 103_200, 104_000]
+        score, reason = s.labscore(predrow(closes), 135_000)
+        self.assertEqual(score, 0)
+        self.assertIn("이미 반영", reason)
+        self.assertEqual(s.labscore(predrow(closes), 136_000)[0], strat.W_PREDICT)
+
+    # 기준가 대비 −4% 연속 하락 예측 — 현재가가 어디에 있든 −만점, 이미 목표가(96,000) 아래로 떨어져 있어도 감점을 지우지 않음
+    # (매수 전용 봇: 급락 중인 종목의 감점을 0으로 올리면 점수가 올라 매수 쪽으로 기움 — '이미 반영' 가드는 상승 가점 억제에만)
     def testfall(self):
         s = Scorer()
         closes = [99_200, 98_400, 97_600, 96_800, 96_000]
-        for price in (100_000, 105_000):
+        for price in (95_000, 96_000, 100_000, 105_000):
             with self.subTest(price=price):
-                self.assertEqual(s.labscore(predrow(closes), price)[0], -strat.W_PREDICT)
-        for price in (95_000, 96_000):
-            with self.subTest(priced_in=price):
                 score, reason = s.labscore(predrow(closes), price)
-                self.assertEqual(score, 0)
-                self.assertIn("이미 반영", reason)
+                self.assertEqual(score, -strat.W_PREDICT)
+                self.assertNotIn("이미 반영", reason)
+
+    # 약한 하락 예측(−2%)도 같음 — 현재가가 이미 목표가(98,000) 이하여도 절반 감점 유지
+    def testdip(self):
+        s = Scorer()
+        closes = [99_600, 99_200, 98_800, 98_400, 98_000]
+        for price in (97_000, 98_000, 100_000):
+            with self.subTest(price=price):
+                score, reason = s.labscore(predrow(closes), price)
+                self.assertEqual(score, -strat.W_PREDICT * 0.5)
+                self.assertNotIn("이미 반영", reason)
 
     # 상승/하락 uptrend_cnt 대칭성 — 5일 중 2일 상승·3일 하락(-4%)도 강하락(-만점)
     def testsymmetry(self):

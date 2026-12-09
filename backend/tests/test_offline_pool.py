@@ -7,6 +7,7 @@ import re
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -23,6 +24,7 @@ from offline.rules import HOLDOUT_START
 from offline.walk import rows
 from service.ai.predict import META, WEIGHTS, artifact, network, panel
 from service.ai.spec import FEATURES, PROFILE, SPEC, VERSION
+from tests.test_predict import rate
 from tests.test_spec import codebase
 
 # validated를 true로 쓰는 JSON·문자열
@@ -144,6 +146,14 @@ class PoolTest(unittest.TestCase):
         self.assertIn("validated false", out)
         self.assertEqual(sorted(f.name for f in self.out.iterdir()), sorted([META, WEIGHTS]))
 
+    # 메타의 만든 시각(created)은 한국 시각(clock), 초 단위
+    def teststamp(self):
+        with mock.patch.object(pool_module, "clock", lambda: datetime(2026, 12, 7, 9, 30, 15, 123456)):
+            code, _, _ = self.outcome(self.argv(), reader=Source(), epochs=1)
+        self.assertEqual(code, 0)
+        meta = json.loads((self.out / META).read_text(encoding="utf-8"))
+        self.assertEqual(meta["created"], "2026-12-07T09:30:15")
+
     # 이미 모델이 있는 폴더에는 쓰지 않음 (사용자가 validated를 고친 모델을 덮어쓰지 않게) — 공급자도 부르지 않음
     def testrefuse(self):
         self.assertEqual(self.outcome(self.argv(), reader=Source(), epochs=1)[0], 0)
@@ -162,34 +172,63 @@ class PoolTest(unittest.TestCase):
         self.assertIs(meta["validated"], False)
         self.assertIs(json.loads((self.out / META).read_text(encoding="utf-8"))["validated"], False)
 
-    # 프로덕션 재학습(--production) — 홀드아웃 표식 없으면 거부(종료코드 2), 표식 있으면 최신 일봉까지 학습하되 validated는 여전히 false
-    def testproduction(self):
-        marker_path = Path(self.tmp.name) / "holdout_used.json"
-        code, _, err = self.outcome(
-            ["--codes", "1,000002,000003", "--since", "2023-06-01", "--production",
-             "--as-of", "2026-01-20", "--marker", str(marker_path),
-             "--out", str(self.out), "--cache", str(self.cache)],
-            reader=Source(), epochs=1,
-        )
-        self.assertEqual(code, 2)
-        self.assertIn("표식", err)
-        marker_path.write_text('{"ran_at": "2026-01-01"}', encoding="utf-8")
+    # 프로덕션 재학습 옵션은 없다 — 최신 일봉까지 다시 학습한 모델은 평가한 가중치가 아니므로 (run.py misuse 주석의 원칙)
+    # --production·--as-of·--marker는 인자 단계에서 거부되고 공급자를 부르지 않음
+    def testoptions(self):
+        gone = (("--production",), ("--as-of", "2026-01-20"), ("--marker", str(Path(self.tmp.name) / "used.json")))
+        for extra in gone:
+            with self.subTest(option=extra[0]):
+                src = Source()
+                with self.assertRaises(SystemExit) as ctx:
+                    self.outcome(self.argv(*extra), reader=src, epochs=1)
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertEqual(src.calls, [])
+                self.assertFalse(self.out.exists())
+
+    # --universe-file — 줄바꿈·쉼표·공백 구분, 주석(#)·BOM 무시, 6자리 정규화·중복 제거, 일봉 상한은 그대로 최종 구간 전날
+    def testuniverse(self):
         ufile = Path(self.tmp.name) / "codes.txt"
-        ufile.write_text("# 유니버스 파일\n1, 000002\n000003\n", encoding="utf-8")
+        ufile.write_bytes(b"\xef\xbb\xbf" + "# 유니버스 파일\n1, 000002\n000003 2  # 중복\n\n".encode("utf-8"))
         src = Source()
-        code, out, _ = self.outcome(
-            ["--universe-file", str(ufile), "--since", "2023-06-01", "--production",
-             "--as-of", "2026-01-20", "--marker", str(marker_path),
-             "--out", str(self.out), "--cache", str(self.cache)],
-            reader=src, epochs=1,
-        )
+        code, out, _ = self.outcome(["--universe-file", str(ufile), "--since", "2023-06-01", "--val-end", "2026-01-15",
+                                     "--out", str(self.out), "--cache", str(self.cache)], reader=src, epochs=1)
         self.assertEqual(code, 0)
-        self.assertTrue(all(c[2] == "2026-01-20" for c in src.calls))
+        codes = ["000001", "000002", "000003"]
+        self.assertEqual([c[0] for c in src.calls], codes)
+        self.assertTrue(all(c[2] < HOLDOUT_START for c in src.calls))
         meta = json.loads((self.out / META).read_text(encoding="utf-8"))
-        self.assertEqual(meta["mode"], "production")
-        self.assertEqual(meta["data"]["last"], "2026-01-20")
+        self.assertEqual(meta["codes"], codes)
+        self.assertLess(meta["data"]["last"], HOLDOUT_START)
+        self.assertNotIn("mode", meta)
         self.assertIs(meta["validated"], False)
-        self.assertIn("프로덕션 재학습", out)
+        self.assertIn("개발 구간", out)
+
+    # 종목 파일 오류 — 없는 파일·코드가 아닌 값·빈 파일은 학습 전에 거부(종료코드 2)하고 공급자를 부르지 않음
+    def testfile(self):
+        cases = {"none": None, "word": "005930\nsamsung\n", "long": "1234567\n", "wide": "００５９３０\n",
+                 "empty": "# 주석만\n\n"}
+        for label, text in cases.items():
+            with self.subTest(case=label):
+                ufile, out = Path(self.tmp.name) / f"{label}.txt", Path(self.tmp.name) / f"model-{label}"
+                if text is not None:
+                    ufile.write_text(text, encoding="utf-8")
+                src = Source()
+                code, _, err = self.outcome(["--universe-file", str(ufile), "--since", "2023-06-01",
+                                             "--out", str(out), "--cache", str(self.cache)], reader=src, epochs=1)
+                self.assertEqual(code, 2)
+                self.assertIn("--universe-file", err)
+                self.assertEqual(src.calls, [])
+                self.assertFalse(out.exists())
+
+    # --codes와 --universe-file을 함께 주면 거부
+    def testconflict(self):
+        ufile = Path(self.tmp.name) / "codes.txt"
+        ufile.write_text("000001\n", encoding="utf-8")
+        src = Source()
+        code, _, err = self.outcome(self.argv("--universe-file", str(ufile)), reader=src, epochs=1)
+        self.assertEqual(code, 2)
+        self.assertIn("함께 쓰지 않음", err)
+        self.assertEqual(src.calls, [])
 
 
 # 부르면 안 되는 학습 함수 자리
@@ -220,6 +259,32 @@ def basket() -> dict[str, pd.DataFrame]:
 # 평가 컷 4개 (2025-03-03·03-10·03-17·03-24) — 2025-03-03 ~ 04-04, 5거래일 간격
 _EVAL = ("2025-03-03", "2025-04-04")
 _CUTS = ["2025-03-03", "2025-03-10", "2025-03-17", "2025-03-24"]
+
+
+# 공용 학습 한 번 — 에폭을 고른 학습과 전체 재학습이 같은 코사인 주기를 씀 (종목별 core()와 같은 규칙)
+class SessionTest(unittest.TestCase):
+    # 최대 6에폭 중 3에폭을 고르면, 재학습 3에폭의 학습률 = 첫 학습의 앞 3에폭 (주기 6)
+    def testschedule(self):
+        rates: list[tuple[int, float]] = []
+        epoch = predict_module.epoch
+        script = iter([3.0, 2.0, 1.0, 1.5, 1.6, 1.7])
+
+        def recorder(model, loader, optimizer, *args):
+            rates.append((len(loader.dataset), optimizer.param_groups[0]["lr"]))
+            return epoch(model, loader, optimizer, *args)
+
+        with mock.patch.object(predict_module, "epoch", recorder), \
+                mock.patch.object(predict_module, "valloss", lambda *args: next(script)):
+            out = pool_module.session({"000001": span("2024-06-03", "2025-06-30", 1)}, epochs=6)
+        self.assertEqual((out["epochs"], out["chosen"]), (6, 3))
+        tried, refit = rates[:6], rates[6:]
+        # 앞 6번은 학습 구간만, 뒤 3번은 전체 윈도우 (더 큼)
+        self.assertEqual(len({n for n, _ in tried}), 1)
+        self.assertEqual(len({n for n, _ in refit}), 1)
+        self.assertLess(tried[0][0], refit[0][0])
+        self.assertEqual(len(refit), 3)
+        np.testing.assert_allclose([lr for _, lr in tried], [rate(n, 6) for n in range(6)], rtol=1e-9)
+        np.testing.assert_allclose([lr for _, lr in refit], [lr for _, lr in tried[:3]], rtol=1e-9)
 
 
 # 3-4 공용 워크포워드 — 컷 every개마다(0이면 첫 컷 한 번) [시작, 컷] 일봉으로 재학습, 사이 컷은 그 모델로 추론만

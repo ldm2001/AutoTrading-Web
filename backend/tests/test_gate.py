@@ -224,11 +224,55 @@ class GateTest(unittest.TestCase):
             return list(inspect.signature(fn).parameters)
 
         self.assertEqual(names(strat.predgate), ["prediction"])
+        self.assertEqual(names(strat.poolgate), [])
         self.assertEqual(names(Scorer.pred), ["self", "prediction", "price"])
         self.assertEqual(names(Scorer.verdict), ["self", "code", "prediction", "fast"])
         self.assertEqual(names(BacktestScorer.val), ["self", "daily", "candles_15m", "price", "prediction"])
         self.assertEqual(names(bt), ["code", "candles_15m", "daily", "cfg", "span", "forecasts", "lag", "scores"])
         self.assertEqual(names(EntryEngine.ent), ["self", "sym", "buy_amount"])
+
+
+# A-6 — 공용 모델만 보는 문 (예측은 보지 않음): 봇이 뒤에서 예측을 만들어 둘지 정할 때 씀, predgate의 공용 모델 쪽 판정과 같은 한 곳
+class PoolGateTest(unittest.TestCase):
+    # 플래그 False면 닫힘 — 공용 모델을 읽지 않음 (기본 경로에서 가중치 파일·torch 로드 없음)
+    def testflag(self):
+        probes: list[int] = []
+
+        def probe():
+            probes.append(1)
+            return poolstub()
+
+        with mock.patch.object(settings, "use_prediction", False), \
+                mock.patch.object(predict_module.predictor, "bundle", probe):
+            self.assertEqual(strat.poolgate(), "예측 연동 꺼짐")
+        self.assertEqual(probes, [])
+
+    # 읽힌 공용 모델 상태별 사유 — 없음·검증 전(False·문자열·필드 없음·메타 없음)·사양 다름, 검증됨 + 같은 사양만 열림("")
+    # 예측 쪽 조건이 다 맞을 때 predgate도 같은 사유 (판정이 두 곳으로 갈리지 않음)
+    def teststates(self):
+        cases = (
+            ("공용 모델 없음", None, "공용 모델 없음"),
+            ("형식 오류", ["model"], "공용 모델 없음"),
+            ("메타 검증 전", poolstub(validated=False), "공용 모델 검증 전"),
+            ("메타 검증 문자열", poolstub(validated="true"), "공용 모델 검증 전"),
+            ("메타 검증 필드 없음", {"model": None, "stats": {}, "meta": {"version": VERSION}}, "공용 모델 검증 전"),
+            ("메타 없음", {"model": None, "stats": {}}, "공용 모델 검증 전"),
+            ("메타 사양 다름", poolstub(version="v1-000000000000"), "공용 모델 사양 불일치"),
+            ("열림", poolstub(), ""),
+        )
+        for label, bundle, want in cases:
+            with self.subTest(label), gateway(bundle=bundle):
+                self.assertEqual(strat.poolgate(), want)
+                self.assertEqual(strat.predgate(pooled(4.0)), want)
+
+    # 확인 중 예외는 그대로 올림 (경고·재시도는 호출자가 정함), predgate는 종전대로 경고 + 닫힘 사유
+    def testfault(self):
+        with gateway(fault=RuntimeError("disk gone")):
+            with self.assertRaises(RuntimeError):
+                strat.poolgate()
+            with self.assertLogs(strat.logger, level="WARNING") as logs:
+                self.assertEqual(strat.predgate(pooled(4.0)), "공용 모델 확인 실패")
+        self.assertTrue(any("disk gone" in m for m in logs.output), logs.output)
 
 
 # 서비스 쪽 소스(main·api·service)의 AST — 경로(백엔드 기준) → 트리

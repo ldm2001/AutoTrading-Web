@@ -13,9 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import offline.pool as pool_module
 import service.ai.predict as predict_module
+from offline import rules
+from offline.metrics import ruling
 from offline.pool import deposit
 from offline.rules import HOLDOUT_START
-from offline.run import main
+from offline.run import digest, main
 from service.ai.predict import network
 from service.ai.spec import FEATURES, PROFILE, SPEC, VERSION
 
@@ -83,18 +85,55 @@ class RunTest(unittest.TestCase):
         self.assertTrue(all(c[2] < HOLDOUT_START for c in src.calls))
         table = pd.read_csv(self.out / "rows.csv", dtype={"code": str})
         self.assertEqual(sorted(table["code"].unique()), ["000001", "000660"])
-        for col in ("base_date", "base_close", "pred1", "pred5", "pred_ret", "actual_ret", "direction"):
+        for col in ("base_date", "base_close", "pred1", "pred5", "pred_ret", "actual_ret", "direction", "halted"):
             self.assertIn(col, table.columns)
         self.assertTrue((table["target_date"] < HOLDOUT_START).all())
+        self.assertFalse(table["halted"].any())
         report = json.loads((self.out / "metrics.json").read_text(encoding="utf-8"))
         self.assertEqual(report["scope"], "dev")
         self.assertEqual(report["rules"]["HOLDOUT_START"], HOLDOUT_START)
+        for key in ("REGISTERED", "REVISED", "HIT_MIN_N", "IC_HAC_LAG"):
+            self.assertEqual(report["rules"][key], getattr(rules, key))
         self.assertFalse(report["verdict"]["pass"])
         self.assertIn("판정 불가", report["verdict"]["notes"]["ic"])
+        # 개정 ③ — 기준일 정지 제외 표 (합성 일봉엔 정지가 없어 전체 표와 같은 행 수), 판정 항목에 tradable
+        self.assertEqual((report["tradable"]["rows"], report["tradable"]["excluded"]), (len(table), 0))
+        self.assertEqual(report["tradable"]["stats"]["rows"], len(table))
+        self.assertIs(report["verdict"]["checks"]["tradable"], False)
         summary = (self.out / "summary.md").read_text(encoding="utf-8")
         self.assertTrue(summary.splitlines()[0].startswith("개발 구간"))
+        self.assertIn(f"min(t, t_HAC) ≥ {rules.IC_T_MIN}", summary)
+        self.assertIn(f"개정 {rules.REVISED}", summary)
         self.assertIn("Direction 효과 0 고정", summary)
+        self.assertIn("기준일 거래정지 제외 표", summary)
+        self.assertIn("둘 다 통과해야 PASS", summary)
         self.assertIn("Direction 효과 0 고정", out)
+
+    # 개정 ③ — 기준일이 거래정지인 컷은 전체 표에 그대로 남고(채점), 제외 표에서만 빠짐
+    def testhalt(self):
+        def reader(code: str, start: str, end: str) -> pd.DataFrame:
+            df = bars()
+            if code == "000660":
+                df.loc[pd.Timestamp("2025-05-08"), ["Open", "High", "Low", "Volume"]] = 0
+            return df
+
+        code, _, _ = self.outcome(self.argv(end="2025-07-31"), reader=reader, core=core)
+        self.assertEqual(code, 0)
+        table = pd.read_csv(self.out / "rows.csv", dtype={"code": str, "base_date": str})
+        flagged = table[table["halted"]]
+        self.assertEqual(list(zip(flagged["code"], flagged["base_date"])), [("000660", "2025-05-08")])
+        report = json.loads((self.out / "metrics.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["stats"]["rows"], len(table))
+        self.assertEqual((report["tradable"]["rows"], report["tradable"]["excluded"]), (len(table) - 1, 1))
+        self.assertEqual(report["tradable"]["stats"]["rows"], len(table) - 1)
+        # 제외 표의 판정·지표 칸은 제외 표로 계산 — 가짜 core는 늘 +5% 예측이라 적중률 표본 = 행 수
+        self.assertIn(f"(n={len(table)})", report["verdict"]["notes"]["hit"])
+        self.assertIn(f"(n={len(table) - 1})", report["verdict"]["tradable"]["notes"]["hit"])
+        summary = (self.out / "summary.md").read_text(encoding="utf-8")
+        self.assertIn("기준일 거래정지 컷 1행 제외", summary)
+        spare = summary.split("## 기준일 거래정지 제외 표")[1].split("## 판정")[0]
+        self.assertIn(f"(n={len(table) - 1})", spare)
+        self.assertNotIn(f"(n={len(table)})", spare)
 
     # 표식이 이미 있으면 --final 거부 — 데이터를 읽지 않고, 결과 폴더도 만들지 않음
     def testrefusal(self):
@@ -117,13 +156,90 @@ class RunTest(unittest.TestCase):
         table = pd.read_csv(self.out / "rows.csv")
         self.assertTrue((table["base_date"] >= HOLDOUT_START).any())
 
-    # 컷 간격 < 5 — 블록이 겹쳐 판정 무효
+    # 컷 간격 < 5 — 블록이 겹쳐 판정 무효 (경계: 4는 무효, 5는 보통 판정)
     def testoverlap(self):
-        code, _, _ = self.outcome(self.argv("--step", "1", end="2025-07-31"), reader=Source(), core=core)
-        self.assertEqual(code, 0)
-        report = json.loads((self.out / "metrics.json").read_text(encoding="utf-8"))
-        self.assertIn("overlap", report["verdict"]["notes"])
-        self.assertFalse(report["verdict"]["pass"])
+        for step, overlap in (("1", True), ("4", True), ("5", False)):
+            with self.subTest(step=step):
+                code, _, _ = self.outcome(self.argv("--step", step, end="2025-07-31"), reader=Source(), core=core)
+                self.assertEqual(code, 0)
+                report = json.loads((self.out / "metrics.json").read_text(encoding="utf-8"))
+                self.assertEqual("overlap" in report["verdict"]["notes"], overlap)
+                self.assertFalse(report["verdict"]["pass"])
+
+    # 입력 오류(날짜 형식·순서, 종목 코드)는 표식·데이터보다 먼저 거부 — 한 번뿐인 최종 구간을 결과 없이 쓰지 않게
+    def testinput(self):
+        cases = [("--start", "2025-13-45"), ("--end", "someday"), ("--end", ""),
+                 ("--start", "2026-03-01", "--end", "2026-02-01"),
+                 ("--codes", "abc"), ("--codes", "0059301"), ("--codes", " , "), ("--codes", "１２３")]
+        for extra in cases:
+            for final in ((), ("--final",)):
+                with self.subTest(extra=extra, final=bool(final)):
+                    code, out, err = self.outcome(self.argv(*extra, *final), reader=tripwire, core=tripwire)
+                    self.assertEqual(code, 2)
+                    self.assertTrue(err.strip())
+                    self.assertEqual(out, "")
+                    self.assertFalse(self.marker.exists())
+                    self.assertFalse(self.out.exists())
+        # --final인데 끝이 최종 구간 시작 전이면 표식만 쓰고 최종 구간은 못 읽음 → 거부
+        code, _, err = self.outcome(self.argv("--final", end="2025-11-21"), reader=tripwire, core=tripwire)
+        self.assertEqual(code, 2)
+        self.assertIn(HOLDOUT_START, err)
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(self.out.exists())
+
+    # 컷 간격이 1 미만이면 표식·데이터보다 먼저 거부 — 한 번뿐인 최종 구간을 결과 없이 쓰지 않게
+    def teststep(self):
+        for step in ("0", "-5"):
+            for final in ((), ("--final",)):
+                with self.subTest(step=step, final=bool(final)):
+                    code, _, err = self.outcome(self.argv("--step", step, *final), reader=tripwire, core=tripwire)
+                    self.assertEqual(code, 2)
+                    self.assertIn("--step", err)
+                    self.assertFalse(self.marker.exists())
+                    self.assertFalse(self.out.exists())
+
+
+# 네 기준을 통과하는 지표 묶음 (요약 표가 읽는 필드까지, 손으로 만든 값) — skill을 0으로 주면 그 표만 실패
+def sheet(rows: int, skill: float = 0.05) -> dict:
+    return {
+        "rows": rows, "usable": rows,
+        "ic": {"mean": 0.04, "std": 0.1, "t": 2.5, "t_hac": 2.3, "dates": 40, "excluded": 0},
+        "mae": {"n": rows, "mae_model": 2.0, "mae_zero": 2.1, "skill": skill},
+        "hits": {"threshold_pct": 1.0, "n": rows,
+                 "model": {"rate": 0.58, "lo": 0.51, "hi": 0.65},
+                 "up": {"rate": 0.52, "lo": 0.45, "hi": 0.59},
+                 "momentum": {"rate": 0.50, "lo": 0.43, "hi": 0.57}},
+        "buckets": [{"score": -10, "n": 40, "mean_ret": -1.0}, {"score": -5, "n": 10, "mean_ret": 5.0},
+                    {"score": 0, "n": 50, "mean_ret": 0.1}, {"score": 5, "n": 35, "mean_ret": 0.4},
+                    {"score": 10, "n": 31, "mean_ret": 0.9}],
+    }
+
+
+# 개정 ③ 요약의 판정 줄 — 두 표의 통과 여부를 각자 적음 (한쪽 판정을 다른 쪽 칸에 옮겨 적지 않음)
+class DigestTest(unittest.TestCase):
+    conf = {"codes": ["000001", "000660"], "start": "2025-05-01", "end": "2025-07-31", "step": 5, "final": False}
+
+    def text(self, full: dict, spare: dict) -> str:
+        return digest(self.conf, full, spare, ruling(full, spare), [], 1.0)
+
+    # 둘 다 통과 → PASS
+    def testpass(self):
+        text = self.text(sheet(200), sheet(190))
+        self.assertIn("**PASS**", text)
+        self.assertIn("전체 표 통과 · 기준일 정지 제외 표 통과", text)
+        self.assertIn("기준일 거래정지 컷 10행 제외 · 남은 표 190행", text)
+
+    # 전체 표 통과 · 제외 표 실패 → 실패
+    def testspare(self):
+        text = self.text(sheet(200), sheet(190, skill=0.0))
+        self.assertIn("**Direction 효과 0 고정**", text)
+        self.assertIn("전체 표 통과 · 기준일 정지 제외 표 실패", text)
+
+    # 전체 표 실패 · 제외 표 통과 → 실패 (제외 표로 바꿔 끼우지 않음)
+    def testhead(self):
+        text = self.text(sheet(200, skill=0.0), sheet(190))
+        self.assertIn("**Direction 효과 0 고정**", text)
+        self.assertIn("전체 표 실패 · 기준일 정지 제외 표 통과", text)
 
 
 

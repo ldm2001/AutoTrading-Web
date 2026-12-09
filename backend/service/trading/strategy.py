@@ -61,7 +61,7 @@ def structfactor(s, fi: FactorInput) -> tuple[float, str]:
 
 # 매매 점수의 문 — Direction은 여기가 열릴 때("")만 0이 아님, 닫히면 0점 사유 (판정은 이 함수 한 곳, Scorer.pred만 부름)
 # 열림 = 플래그 True + 예측 출처 pooled + 예측 validated True + 예측 사양 = 지금 VERSION + 지금 읽힌 공용 모델 메타도 validated True·같은 사양
-# 공용 모델 확인은 앞 조건을 다 지난 경우만 (기본 경로에서 가중치 파일·torch를 읽지 않음), 확인 실패는 경고 + 닫힘
+# 공용 모델 확인(poolgate)은 앞 조건을 다 지난 경우만 (기본 경로에서 가중치 파일·torch를 읽지 않음), 확인 실패는 경고 + 닫힘
 def predgate(prediction) -> str:
     if not settings.use_prediction:
         return "예측 연동 꺼짐"
@@ -74,12 +74,19 @@ def predgate(prediction) -> str:
     if prediction.get("spec") != VERSION:
         return "예측 사양 불일치"
     try:
-        # 지연 임포트 (torch) — 서비스 프로세스에서는 api/stock이 이미 읽어 둠
-        from service.ai.predict import predictor
-        pool = predictor.bundle()
+        return poolgate()
     except Exception as e:
         logger.warning(f"공용 모델 확인 실패 — Direction 0점: {e}")
         return "공용 모델 확인 실패"
+
+# 지금 읽힌 공용 모델이 매매 점수에 쓸 수 있는 상태인지 — ""면 가능, 아니면 닫힌 사유 (예측은 보지 않음, 공용 모델 쪽 판정은 이 함수 한 곳)
+# 봇이 뒤에서 예측을 만들어 둘지 정할 때도 씀 (점수에 못 쓰는 예측을 미리 만들지 않음), 확인 중 예외는 호출자에게 그대로
+def poolgate() -> str:
+    if not settings.use_prediction:
+        return "예측 연동 꺼짐"
+    # 지연 임포트 (torch) — 서비스 프로세스에서는 api/stock이 이미 읽어 둠
+    from service.ai.predict import predictor
+    pool = predictor.bundle()
     if not isinstance(pool, dict):
         return "공용 모델 없음"
     meta = pool.get("meta")
@@ -244,7 +251,7 @@ class Scorer:
         return self.labscore(prediction, price)
 
     # 문 없는 Direction 규칙 — 서비스 코드는 pred(문 통과 뒤)로만 부름, 직접 부르는 것은 오프라인 하네스뿐 (tests/test_gate.py가 고정)
-    # 기준은 학습에 쓴 확정 일봉의 마지막 종가(base_close), 장중 현재가가 이미 예측 목표를 돌파했으면 가산점 억제
+    # 기준은 학습에 쓴 확정 일봉의 마지막 종가(base_close), 장중 현재가가 이미 상승 목표를 돌파했으면 가산점 억제 (감점은 그대로)
     def labscore(self, prediction: dict | None, price: int | None = None) -> tuple[float, str]:
         if prediction is None:
             return 0, "예측 데이터 없음"
@@ -263,14 +270,14 @@ class Scorer:
             if p["close"] > prev:
                 uptrend_cnt += 1
             prev = p["close"]
-        # 장중 이미 반영(priced-in) 가드 — KRX 가격제한폭(±35% 이내) 동일 스케일 현재가가 이미 목표에 도달했으면 0점
+        # 장중 이미 반영(priced-in) 가드 — 상승 가점에만: 현재가가 이미 상승 목표에 도달했으면 0점
+        # 같은 가격 스케일일 때만 봄 — KRX 가격제한폭 ±30% (+버퍼 ±35% 이내)
+        # 하락 쪽은 가드 없음 — 이미 그만큼 떨어진 종목의 감점을 0으로 올리면 매수 전용 봇에서 급락 종목 점수가 올라감
         if price and price > 0:
             intraday_pct = (price - base) / base * 100
             if abs(intraday_pct) <= 35:
                 if change_pct > 1 and intraday_pct >= change_pct:
                     return 0, f"방향 필터: 상승 목표 이미 반영 (현재 {intraday_pct:+.1f}% ≥ 예측 {change_pct:+.1f}%)"
-                if change_pct < -1 and intraday_pct <= change_pct:
-                    return 0, f"방향 필터: 하락 목표 이미 반영 (현재 {intraday_pct:+.1f}% ≤ 예측 {change_pct:+.1f}%)"
         # 방향성 필터: 강한 추세만 반영 (±3% 이상, 상승 >= 3 / 하락 <= 2 대칭)
         if change_pct > 3 and uptrend_cnt >= 3:
             return W_PREDICT, f"방향 필터: 상승 +{change_pct:.1f}% (5일)"

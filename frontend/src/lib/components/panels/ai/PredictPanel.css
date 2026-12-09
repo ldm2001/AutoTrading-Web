@@ -47,6 +47,8 @@
 	border: 1px solid rgba(16, 185, 129, 0.25);
 }
 
+/* held = 검증된 공용 모델이지만 매매 점수의 문이 닫힘 — 매매에 안 쓰이는 표시는 미검증과 같은 주황 (초록은 매매에 쓰일 수 있는 경우만) */
+.predict-source.held,
 .predict-source.unverified {
 	background: rgba(217, 119, 6, 0.08);
 	color: #b45309;
