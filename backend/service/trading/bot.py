@@ -24,6 +24,8 @@ _BACKOFF = (30, 120, 600)
 _EOD_RETRY = 60
 # 예측 프리워밍 실패 후 재시도 간격 (초) — 루프가 5초마다 돌아도 같은 경고를 쏟아내지 않음
 _WARM_RETRY = 600
+# 정상 운전 기준 (초) — 루프가 이만큼 돈 뒤의 예외는 새 장애로 보고 재시작 횟수를 처음부터 (하루 누적 4번째 예외에 그날 매매가 멈추지 않게)
+_STEADY = 1800
 
 # Bot 클래스 — 매수/손절/익절/장마감 자동매매 루프
 class Bot:
@@ -153,6 +155,13 @@ class Bot:
     async def msg(self, text: str) -> None:
         await self.notifier.msg(text)
 
+    # 경보 — 알림 실패는 로그만 (경보 경로 예외가 손절 감시 루프를 멈추지 않게)
+    async def alarm(self, text: str) -> None:
+        try:
+            await self.msg(text)
+        except Exception as e:
+            logger.warning("Alert failed: %s", e)
+
     # 공개 호환 — main이 bot.onmessage로 주입 → Notifier로 라우팅
     @property
     def onmessage(self) -> Callable | None:
@@ -265,20 +274,25 @@ class Bot:
         await self.entries.ent(sym, buy_amount)
 
     # 매수 스캔 1회 — 대기 매수 재대조(게이트와 무관하게 손절 감시 편입) → 국면 게이트 → 진입
+    # 조회 실패(잔고·예수금 등)는 경보 후 이번 회차만 건너뜀 — 루프로 번지면 재시작 대기(30·120·600초) 동안 손절 감시가 멈춤
     async def sweep(self) -> None:
-        await self.pend()
-        if not await self.entries.gate():
-            return
-        total_cash = await self.broker.cash()
-        buy_amount = total_cash * settings.buy_percent
-        for sym in self.scan():
-            # 대기 매수(결과 불명 포함)도 한도에 셈 — 체결됐을 수 있어 bought만 세면 한도를 넘겨 삼
-            if len(set(self.bought) | self.pendbuys) >= settings.target_buy_count:
-                break
-            if sym in self.bought or sym in self.pendbuys:
-                continue
-            await self.ent(sym, buy_amount)
-            await asyncio.sleep(1)
+        try:
+            await self.pend()
+            if not await self.entries.gate():
+                return
+            total_cash = await self.broker.cash()
+            buy_amount = total_cash * settings.buy_percent
+            for sym in self.scan():
+                # 대기 매수(결과 불명 포함)도 한도에 셈 — 체결됐을 수 있어 bought만 세면 한도를 넘겨 삼
+                if len(set(self.bought) | self.pendbuys) >= settings.target_buy_count:
+                    break
+                if sym in self.bought or sym in self.pendbuys:
+                    continue
+                await self.ent(sym, buy_amount)
+                await asyncio.sleep(1)
+        except Exception as e:
+            logger.warning("Buy scan failed: %s", e)
+            await self.alarm(f"[매수 스캔 건너뜀] {e} — 손절 감시는 계속, 다음 5분 스캔에서 다시 시도")
 
     # 장마감 청산 1회 시도 — 예외는 경보 후 False (루프로 전파되면 15:15 이후라 재시작 없이 종료), 잔여 없으면 True
     async def eod(self) -> bool:
@@ -312,16 +326,21 @@ class Bot:
         return False
 
     # 슈퍼바이저 — loop 예외 시 경보 + 바운드 재시작 (장중 한정), 종료 시 구독 정리
+    # 재시작 횟수는 연속 장애 기준 — 그 회차가 _STEADY초 이상 정상으로 돈 뒤의 예외면 처음부터 다시 셈
     async def supervisor(self) -> None:
         attempts = 0
         try:
             while True:
+                began = clock()
                 try:
                     await self.loop()
                     break
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
+                    # 오래 정상으로 돈 회차의 예외는 직전 장애와 별개 — 기동 이후가 아니라 이번 회차 시간으로 잼 (곧바로 거듭 죽으면 그대로 포기)
+                    if clock() - began >= datetime.timedelta(seconds=_STEADY):
+                        attempts = 0
                     held = ", ".join(f"{v.get('name', k)}({k})" for k, v in self.bought.items()) or "없음"
                     logger.exception("Bot crashed")
                     await self.msg(f"[봇 비정상 정지] {e} — 보유: {held}")
@@ -346,8 +365,8 @@ class Bot:
                 self._unsub_tick()
                 self._unsub_tick = None
 
-    # 메인 루프
-    async def loop(self) -> None:
+    # 기동 요약 — 잔고·예수금 안내, 실패는 경보만 (요약 때문에 손절 감시 루프가 못 뜨지 않게)
+    async def summary(self) -> None:
         try:
             total_cash = await self.broker.cash()
             items, evaluation = await self.broker.holdings()
@@ -377,6 +396,14 @@ class Bot:
             lines.append(f"전략: 멀티팩터 (매수>{settings.buy_score_threshold}점, 손절=FVG동적(폴백{settings.stop_loss_pct}%), 익절+{settings.take_profit_pct}%)")
             lines.append("==================")
             await self.msg("\n".join(lines))
+        except Exception as e:
+            logger.warning("Start summary failed: %s", e)
+            await self.alarm(f"[시작 요약 실패] {e} — 손절 감시는 계속")
+
+    # 메인 루프
+    async def loop(self) -> None:
+        try:
+            await self.summary()
 
             last_eval_min = -1
             last_check = None

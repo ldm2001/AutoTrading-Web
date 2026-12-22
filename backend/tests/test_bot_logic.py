@@ -518,6 +518,126 @@ class TradingBotLogicTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("999999", alerts[0])
         self.assertNotIn("222222", alerts[0])
 
+    # 매수 스캔의 조회 실패(대기 매수 재대조의 잔고·예수금)는 경보 후 이번 회차만 건너뜀 — 매수 없음, 경보가 실패해도 예외를 밖으로 내지 않음
+    async def testscanfault(self):
+        async def buysig(_sym: str, _prediction: object) -> dict:
+            return {"signal": "buy", "score": 90, "price": 1000, "factors": [], "stop_price": 900}
+
+        async def down(*_a, **_k):
+            raise RuntimeError("kis down")
+
+        for point in ("pend", "cash", "alert"):
+            with self.subTest(point=point):
+                broker = BrokerStub()
+                broker.index_rows = [{"code": "KOSPI", "change_percent": 0.1}]
+                if point == "pend":
+                    broker.holdings = down
+                else:
+                    broker.cash = down
+                bot = Bot(broker, QueueStub(), {}, lambda: ["111111"])
+                bot.notifier.msg = noop
+                bot.pendbuys = {"222222"}
+                captured: list[str] = []
+                failing = point == "alert"
+
+                async def cap(text: str) -> None:
+                    if failing:
+                        raise RuntimeError("ws send failed")
+                    captured.append(text)
+
+                bot.msg = cap
+                with tempfile.TemporaryDirectory() as tmp, \
+                        mock.patch.object(entry_module, "verdict", buysig), \
+                        mock.patch.object(entry_module, "wfin", lambda *_a, **_k: None), \
+                        self.assertLogs("service.trading.bot", level="WARNING"):
+                    bot.entries.evals = Path(tmp)
+                    await bot.sweep()
+
+                self.assertEqual(broker.buys, [])
+                if not failing:
+                    self.assertEqual(len([m for m in captured if m.startswith("[매수 스캔 건너뜀]")]), 1)
+
+    # 매수 스캔이 예외로 끝나도 루프는 계속 — 다음 회차 손절 감시가 그대로 돎 (루프가 죽으면 30·120·600초 재시작 대기 동안 손절 공백)
+    async def testscanloop(self):
+        broker = BrokerStub()
+        broker.index_rows = [{"code": "KOSPI", "change_percent": 0.1}]
+        healthy = broker.cash
+        calls = {"n": 0}
+
+        # 기동 요약 조회만 성공, 스캔의 예수금 조회부터 실패
+        async def flaky() -> int:
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                raise RuntimeError("kis down")
+            return await healthy()
+
+        broker.cash = flaky
+        bot = Bot(broker, QueueStub(), {}, lambda: [])
+        bot.msg = noop
+        bot.notifier.msg = noop
+        oneshot(bot)
+        del bot.sweep
+        rounds = {"risk": 0, "close": 0}
+
+        # 손절 게이트 자리 — 회차를 세고 틱 이벤트를 세워 회차 사이 5초 대기를 건너뜀
+        async def tick() -> None:
+            rounds["risk"] += 1
+            bot._tick_event.set()
+
+        async def second(_now: datetime.datetime) -> bool:
+            rounds["close"] += 1
+            return rounds["close"] >= 2
+
+        bot.riskgate = tick
+        bot.closeout = second
+        stamps = iter([
+            datetime.datetime(2026, 10, 22, 10, 5, 0),
+            datetime.datetime(2026, 10, 22, 10, 5, 3),
+        ])
+        with mock.patch.object(bot_module, "clock", lambda: next(stamps)), \
+                self.assertLogs("service.trading.bot", level="WARNING"):
+            await bot.loop()
+
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(rounds["risk"], 2)
+
+    # 기동 요약(잔고·예수금 안내)이 실패해도 경보만 — 루프 밖으로 번지면 장 시작 전 기동은 재시작 없이 그날 정지, 장중 재기동은 재시작 횟수만 소진
+    async def testsummaryfault(self):
+        async def down(*_a, **_k):
+            raise RuntimeError("kis down")
+
+        for point in ("cash", "holdings", "send"):
+            with self.subTest(point=point):
+                broker = BrokerStub()
+                if point == "cash":
+                    broker.cash = down
+                elif point == "holdings":
+                    broker.holdings = down
+                bot = Bot(broker, QueueStub(), {}, lambda: [])
+                captured: list[str] = []
+                failing = point == "send"
+
+                async def cap(text: str) -> None:
+                    if failing:
+                        raise RuntimeError("ws send failed")
+                    captured.append(text)
+
+                bot.msg = cap
+                oneshot(bot)
+                rounds = {"risk": 0}
+
+                async def counted() -> None:
+                    rounds["risk"] += 1
+
+                bot.riskgate = counted
+                with mock.patch.object(bot_module, "clock", lambda: datetime.datetime(2026, 10, 22, 10, 31, 5)), \
+                        self.assertLogs("service.trading.bot", level="WARNING"):
+                    await bot.loop()
+
+                self.assertEqual(rounds["risk"], 1)
+                if not failing:
+                    self.assertEqual(len([m for m in captured if m.startswith("[시작 요약 실패]")]), 1)
+
     # 15:20 이후 잔여(보유·대기) 있으면 오버나이트 경보 후 종료 — 무경보면 다음 날 복원 대조로만 인지
     async def testleftover(self):
         bot = Bot(BrokerStub(), QueueStub(), {}, lambda: [])

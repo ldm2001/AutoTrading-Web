@@ -1,7 +1,9 @@
 import asyncio
+import datetime
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -158,6 +160,74 @@ class BotSupervisorTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(loops["n"], 2)
         self.assertFalse(bot.crashed)
+
+    # T13 — 오래 정상으로 돈 뒤의 예외는 새 장애로 보고 재시작 횟수를 처음부터 — 하루 동안 누적되면 4번째 예외에 그날 매매 정지
+    async def testt13(self):
+        settings.bot_restart_on_crash = True
+        bot_module._BACKOFF = (0, 0, 0)
+        bot = botrig()
+        bot.hours = lambda: True
+        bot.redo = lambda: None
+        captured: list[str] = []
+
+        # msg 캡처
+        async def cap(text: str) -> None:
+            captured.append(text)
+
+        bot.msg = cap
+        now = {"at": datetime.datetime(2026, 10, 22, 9, 10)}
+        loops = {"n": 0}
+
+        # 1~3회차는 곧바로 예외, 4회차는 31분 정상으로 돈 뒤 예외, 5회차는 정상 종료
+        async def flaky() -> None:
+            loops["n"] += 1
+            if loops["n"] == 4:
+                now["at"] += datetime.timedelta(minutes=31)
+            if loops["n"] <= 4:
+                raise RuntimeError("ws send failed")
+
+        bot.loop = flaky
+        with mock.patch.object(bot_module, "clock", lambda: now["at"]):
+            await bot.supervisor()
+
+        self.assertEqual(loops["n"], 5)
+        self.assertFalse(bot.crashed)
+        self.assertFalse(any("재시작 포기" in m for m in captured))
+        restarts = [m.split("]")[0] for m in captured if m.startswith("[봇 재시작")]
+        self.assertEqual(restarts, ["[봇 재시작 1/3", "[봇 재시작 2/3", "[봇 재시작 3/3", "[봇 재시작 1/3"])
+
+    # T14 — 초기화 기준은 예외가 난 그 회차의 정상 운전 시간 — 오래 돈 뒤 곧바로 거듭 죽으면 3회 재시작 뒤 포기 (기동 이후 시간으로 재면 무한 재시작)
+    async def testt14(self):
+        settings.bot_restart_on_crash = True
+        bot_module._BACKOFF = (0, 0, 0)
+        bot = botrig()
+        bot.hours = lambda: True
+        bot.redo = lambda: None
+        captured: list[str] = []
+
+        # msg 캡처
+        async def cap(text: str) -> None:
+            captured.append(text)
+
+        bot.msg = cap
+        now = {"at": datetime.datetime(2026, 10, 22, 9, 10)}
+        loops = {"n": 0}
+
+        # 1회차만 31분 정상으로 돈 뒤 예외, 2회차부터 곧바로 예외 (6회차는 정상 종료 — 포기하지 않으면 여기까지 옴)
+        async def flaky() -> None:
+            loops["n"] += 1
+            if loops["n"] == 1:
+                now["at"] += datetime.timedelta(minutes=31)
+            if loops["n"] <= 5:
+                raise RuntimeError("kis down")
+
+        bot.loop = flaky
+        with mock.patch.object(bot_module, "clock", lambda: now["at"]):
+            await bot.supervisor()
+
+        self.assertEqual(loops["n"], 4)
+        self.assertTrue(bot.crashed)
+        self.assertTrue(any("재시작 포기" in m for m in captured))
 
     # T11 — FR-08: start→자연종료→start 반복 시 tick 핸들러 누적 없음
     async def testt11(self):
