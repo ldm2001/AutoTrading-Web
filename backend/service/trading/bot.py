@@ -255,7 +255,8 @@ class Bot:
         total_cash = await self.broker.cash()
         buy_amount = total_cash * settings.buy_percent
         for sym in self.scan():
-            if len(self.bought) >= settings.target_buy_count:
+            # 대기 매수(결과 불명 포함)도 한도에 셈 — 체결됐을 수 있어 bought만 세면 한도를 넘겨 삼
+            if len(set(self.bought) | self.pendbuys) >= settings.target_buy_count:
                 break
             if sym in self.bought or sym in self.pendbuys:
                 continue

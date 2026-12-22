@@ -92,7 +92,8 @@ async def purchase(request: Request, order: OrderRequest, _key: str = Depends(gu
     try:
         return await kis.purchase(order.code, order.qty)
     except Exception:
-        raise HTTPException(502, "주문 처리에 실패했습니다")
+        # 응답 시간 초과·5xx는 접수됐을 수 있음 — '실패'로 알리면 같은 주문을 또 넣음
+        raise HTTPException(502, "주문 결과를 확인하지 못했습니다 — 잔고·체결 내역을 확인한 뒤 다시 주문하세요")
 
 # 시장가 매도 주문
 @router.post("/sell")
@@ -101,7 +102,8 @@ async def sale(request: Request, order: OrderRequest, _key: str = Depends(guard)
     try:
         return await kis.sale(order.code, order.qty)
     except Exception:
-        raise HTTPException(502, "주문 처리에 실패했습니다")
+        # 응답 시간 초과·5xx는 접수됐을 수 있음 — '실패'로 알리면 같은 주문을 또 넣음
+        raise HTTPException(502, "주문 결과를 확인하지 못했습니다 — 잔고·체결 내역을 확인한 뒤 다시 주문하세요")
 
 # 섹터별 포트폴리오 히트맵 데이터
 @router.get("/portfolio/heatmap")

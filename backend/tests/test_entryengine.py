@@ -68,6 +68,33 @@ class BrokerStub:
         return self._indices or []
 
 
+# 주문은 나갔는데 응답이 끊기는 broker 스텁 (시간 초과·5xx — 접수·체결됐을 수 있음)
+class TimeoutStub(BrokerStub):
+    async def purchase(self, code: str, qty: int) -> dict:
+        self.buys.append((code, qty))
+        raise TimeoutError("read timeout")
+
+
+# 접수 직후 잔고 조회가 실패하는 포지션 스텁
+class BlindStub(PositionStub):
+    async def pos(self, code: str, stop_price=None) -> dict | None:
+        raise RuntimeError("holdings down")
+
+
+# 거래 기록 쓰기가 실패하는 기록 스텁 (디스크 가득 참)
+class FullStub(JournalStub):
+    async def rec(self, *a) -> None:
+        raise OSError(28, "No space left on device")
+
+
+# 결과 불명 경보만 실패하는 알림 스텁 (디스코드·웹소켓 장애)
+class MuteStub(NotifierStub):
+    async def msg(self, text: str) -> None:
+        if "결과 불명" in text:
+            raise RuntimeError("notify down")
+        self.msgs.append(text)
+
+
 # 매수 시그널 평가 스텁
 def buysig(score: float, price: int = 1000, stop_price=900):
     async def stub(_sym: str, _prediction: object) -> dict:
@@ -132,6 +159,71 @@ class EntryEngineTest(unittest.IsolatedAsyncioTestCase):
         await e.ent("005930", 10_000)
         self.assertIn("005930", pos.pending_buys)
         self.assertEqual(pos.pending_stops.get("005930"), 900)
+
+    # 주문 응답 예외(시간 초과·5xx)는 결과 불명 → pending·손절가 유지 + 경보, 같은 종목 재매수 안 함
+    # pending을 풀면 체결된 주식이 손절·장마감 청산 밖에 남고 다음 sweep이 또 삼
+    async def testorderfault(self):
+        entry_module.verdict = buysig(settings.buy_score_threshold + 10)
+        pos = PositionStub()
+        broker = TimeoutStub()
+        notifier = NotifierStub()
+        e = EntryEngine(broker, pos, JournalStub(), notifier, {"005930": "삼성"})
+        with self.assertLogs("service.trading.entryengine", level="ERROR"):
+            await e.ent("005930", 10_000)
+        self.assertIn("005930", pos.pending_buys)
+        self.assertEqual(pos.pending_stops.get("005930"), 900)
+        self.assertTrue(any("결과 불명" in m and "삼성(005930)" in m for m in notifier.msgs))
+        await e.ent("005930", 10_000)
+        self.assertEqual(broker.buys, [("005930", 10)])
+
+    # 접수 직후 잔고 확인 실패도 결과 불명 → pending·손절가 유지 + 경보
+    async def testposfault(self):
+        entry_module.verdict = buysig(settings.buy_score_threshold + 10)
+        pos = BlindStub()
+        notifier = NotifierStub()
+        e = EntryEngine(BrokerStub(), pos, JournalStub(), notifier, {})
+        with self.assertLogs("service.trading.entryengine", level="ERROR"):
+            await e.ent("005930", 10_000)
+        self.assertIn("005930", pos.pending_buys)
+        self.assertEqual(pos.pending_stops.get("005930"), 900)
+        self.assertTrue(any("결과 불명" in m for m in notifier.msgs))
+
+    # 주문 전 예외(평가 실패)는 미주문 → pending 해제, 결과 불명 경보 없음 (다음 sweep에 다시 평가)
+    async def testevalfault(self):
+        async def broken(_sym: str, _prediction: object) -> dict:
+            raise RuntimeError("candles down")
+
+        entry_module.verdict = broken
+        pos = PositionStub()
+        broker = BrokerStub()
+        notifier = NotifierStub()
+        e = EntryEngine(broker, pos, JournalStub(), notifier, {})
+        with self.assertLogs("service.trading.entryengine", level="ERROR"):
+            await e.ent("005930", 10_000)
+        self.assertEqual(broker.buys, [])
+        self.assertNotIn("005930", pos.pending_buys)
+        self.assertEqual(notifier.msgs, [])
+
+    # 거부가 확정된 주문 뒤 기록 실패는 결과 불명이 아님 → pending 해제, 결과 불명 경보 없음
+    async def testrejection(self):
+        entry_module.verdict = buysig(settings.buy_score_threshold + 10)
+        pos = PositionStub()
+        notifier = NotifierStub()
+        e = EntryEngine(RejectStub(), pos, FullStub(), notifier, {})
+        with self.assertLogs("service.trading.entryengine", level="ERROR"):
+            await e.ent("005930", 10_000)
+        self.assertNotIn("005930", pos.pending_buys)
+        self.assertNotIn("005930", pos.pending_stops)
+        self.assertFalse(any("결과 불명" in m for m in notifier.msgs))
+
+    # 결과 불명 경보 전송이 실패해도 예외가 sweep으로 새지 않고 pending은 유지 — 새면 루프(손절 포함)가 재시작
+    async def testalertfault(self):
+        entry_module.verdict = buysig(settings.buy_score_threshold + 10)
+        pos = PositionStub()
+        e = EntryEngine(TimeoutStub(), pos, JournalStub(), MuteStub(), {})
+        with self.assertLogs("service.trading.entryengine", level="ERROR"):
+            await e.ent("005930", 10_000)
+        self.assertIn("005930", pos.pending_buys)
 
     # 보유 중 종목 재진입 차단
     async def testheld(self):

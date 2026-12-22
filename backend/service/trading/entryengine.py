@@ -100,6 +100,8 @@ class EntryEngine:
         if sym in self.positions.bought or sym in self.positions.pending_buys:
             return
         keep_pending = False
+        # 주문을 보낸 뒤 결과가 확정되지 않은 상태 — 이때 난 예외는 접수·체결됐을 수 있음
+        unsure = False
         self.positions.pending_buys.add(sym)
         try:
             # 예측 데이터 — 캐시만 사용 (예측을 기다리지 않음), 없으면 뒤에서 만들기 시작하고 이번 평가는 예측 없이
@@ -140,7 +142,10 @@ class EntryEngine:
             if sp:
                 await self.notifier.msg(f"  → 구조적 손절가: {sp:,.0f}원")
 
+            unsure = True
             order = await self.broker.purchase(sym, qty)
+            # 거부가 확정되면 결과 불명 아님
+            unsure = bool(order["success"])
             self.receipt(eval_id, sym, qty, order)
             name = self.names.get(sym, sym)
             if order["success"]:
@@ -156,6 +161,17 @@ class EntryEngine:
 
         except Exception as e:
             logger.error(f"Buy check error ({sym}): {e}")
+            # 주문 응답 예외(시간 초과·5xx)·접수 직후 잔고 확인 실패 — 체결됐을 수 있으니 대기 매수로 남겨 다음 sweep·장마감 청산이 잔고와 대조, 재매수 안 함
+            if unsure and sym not in self.positions.bought:
+                keep_pending = True
+                if sp is not None:
+                    self.positions.pending_stops[sym] = sp
+                try:
+                    await self.notifier.msg(
+                        f"[매수 결과 불명] {self.names.get(sym, sym)}({sym}) {qty}주 — {e} · 잔고 확인 전까지 재매수 안 함"
+                    )
+                except Exception as alert_err:
+                    logger.error(f"Buy alert failed ({sym}): {alert_err}")
         finally:
             if not keep_pending:
                 self.positions.pending_buys.discard(sym)

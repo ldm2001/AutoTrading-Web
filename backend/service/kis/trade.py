@@ -1,5 +1,6 @@
 # KIS 잔고 조회 및 시장가 주문 모듈
 import json
+import logging
 import time
 import datetime
 
@@ -10,6 +11,8 @@ from collections.abc import Callable
 from service.kis.auth import Auth
 from service.kis.policy import Policy
 from service.infra.ttl_cache import TTLCache
+
+logger = logging.getLogger(__name__)
 
 # 실전/모의 TR ID — settings.mock에 따라 분기 (모의투자는 V 접두 코드)
 _TR_REAL = {"holdings": "TTTC8434R", "cash": "TTTC8908R", "buy": "TTTC0802U", "sell": "TTTC0801U"}
@@ -32,10 +35,14 @@ class Trade:
         self.policy = policy
         self._audit = audit
 
-    # 감사 로그 기록
+    # 감사 로그 기록 — 실패해도 주문 결과를 바꾸지 않음 (접수된 주문이 예외로 바뀌면 호출부가 미주문으로 보고 다시 주문)
     def log(self, entry: dict) -> None:
-        if self._audit:
+        if not self._audit:
+            return
+        try:
             self._audit(entry)
+        except Exception as e:
+            logger.error("Order audit log failed (%s %s): %s", entry.get("code"), entry.get("tr_id"), e)
 
     # 보유 종목과 요약을 조회
     async def holdings(self) -> tuple[dict[str, dict], dict]:

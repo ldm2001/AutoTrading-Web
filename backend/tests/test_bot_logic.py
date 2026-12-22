@@ -1,7 +1,10 @@
 import datetime
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+from config import settings
 import service.trading.bot as bot_module
 import service.trading.entryengine as entry_module
 import service.trading.journal as journal_module
@@ -182,6 +185,61 @@ class TradingBotLogicTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.bought["111111"]["qty"], 7)
         self.assertEqual(bot.pendbuys, set())
         self.assertEqual(broker.buys, [])
+
+    # 대기 매수도 보유 한도에 셈 — 결과 불명 주문은 체결됐을 수 있어 bought만 세면 한도를 넘겨 삼
+    async def testpendcap(self):
+        async def buysig(_sym: str, _prediction: object) -> dict:
+            return {"signal": "buy", "score": 90, "price": 1000, "factors": [], "stop_price": 900}
+
+        broker = BrokerStub()
+        broker.index_rows = [{"code": "KOSPI", "change_percent": 0.1}]
+        bot = Bot(broker, QueueStub(), {}, lambda: ["444444"])
+        bot.notifier.msg = noop
+        bot.bought = {
+            f"10000{i}": {"name": "보유", "qty": 1, "avg_price": 1000}
+            for i in range(settings.target_buy_count - 1)
+        }
+        bot.pendbuys = {"333333"}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(entry_module, "verdict", buysig), \
+                mock.patch.object(entry_module, "wfin", lambda *_a, **_k: None):
+            bot.entries.evals = Path(tmp)
+            await bot.sweep()
+
+        self.assertEqual(broker.buys, [])
+
+    # 결과 불명 매수 → 다음 sweep이 잔고와 대조해 체결분을 보유로 편입(손절가 승계), 같은 종목 재매수 없음
+    async def testlatefill(self):
+        async def buysig(_sym: str, _prediction: object) -> dict:
+            return {"signal": "buy", "score": 90, "price": 1000, "factors": [], "stop_price": 900}
+
+        broker = BrokerStub()
+        broker.index_rows = [{"code": "KOSPI", "change_percent": 0.1}]
+        accepted = broker.purchase
+
+        # 주문은 접수됐는데 응답이 시간 초과
+        async def lost(code: str, qty: int) -> dict:
+            await accepted(code, qty)
+            raise TimeoutError("read timeout")
+
+        broker.purchase = lost
+        bot = Bot(broker, QueueStub(), {"111111": "지연"}, lambda: ["111111"])
+        bot.notifier.msg = noop
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(entry_module, "verdict", buysig), \
+                mock.patch.object(entry_module, "wfin", lambda *_a, **_k: None):
+            bot.entries.evals = Path(tmp)
+            with self.assertLogs("service.trading.entryengine", level="ERROR"):
+                await bot.sweep()
+            broker._holdings = {
+                "111111": {"code": "111111", "name": "지연", "qty": 330, "avg_price": 1000, "current_price": 1000},
+            }
+            await bot.sweep()
+
+        self.assertEqual(len(broker.buys), 1)
+        self.assertEqual(bot.bought["111111"]["qty"], 330)
+        self.assertEqual(bot.bought["111111"]["stop_price"], 900)
+        self.assertEqual(bot.pendbuys, set())
 
     # 장마감 청산 직전 대기 매수 재대조 — 마지막 스캔 뒤 잔고에 반영된 매수분이 오버나이트로 남지 않게
     async def testsellpos(self):
