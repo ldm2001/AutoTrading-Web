@@ -60,29 +60,44 @@ class RiskMonitor:
 
                 if should_stop:
                     label = f"구조적 {sp:,.0f}" if sp else f"{settings.stop_loss_pct}%"
-                    await self.notifier.msg(
+                    await self.alarm(
                         f"[손절] {info['name']}({code}) 수익률 {pnl:.2f}% (기준: {label})"
                     )
-                    result = await self.broker.sale(code, info["qty"])
-                    await self.journal.rec(code, info["name"], "sell", info["qty"], cp, result["success"])
-                    if result["success"]:
-                        wfout(code, "stop", cp, info["qty"], pnl)
-                        self.positions.drop(code)
+                    await self.liquidation(code, info, "stop", cp, pnl)
                     continue
 
                 # 익절 체크
                 if pnl >= settings.take_profit_pct:
-                    await self.notifier.msg(
+                    await self.alarm(
                         f"[익절] {info['name']}({code}) 수익률 +{pnl:.2f}% ≥ +{settings.take_profit_pct}%"
                     )
-                    result = await self.broker.sale(code, info["qty"])
-                    await self.journal.rec(code, info["name"], "sell", info["qty"], cp, result["success"])
-                    if result["success"]:
-                        wfout(code, "profit", cp, info["qty"], pnl)
-                        self.positions.drop(code)
+                    await self.liquidation(code, info, "profit", cp, pnl)
 
             except Exception as e:
                 logger.error(f"Holdings check error ({code}): {e}")
+
+    # 손절·익절 매도 — 접수되면 기록보다 먼저 보유에서 제거 (기록·알림 실패나 봇 중지로 남으면 2초마다 같은 종목 재매도)
+    async def liquidation(self, code: str, info: dict, reason: str, cp: int, pnl: float) -> None:
+        result = await self.broker.sale(code, info["qty"])
+        if result["success"]:
+            self.positions.drop(code)
+            wfout(code, reason, cp, info["qty"], pnl)
+        await self.record(code, info["name"], info["qty"], cp, result["success"])
+
+    # 매도 기록 — 거래 파일·체결 알림 실패는 따로 경보하고 예외를 올리지 않음 (매도 접수 여부는 이미 정해짐)
+    async def record(self, code: str, name: str, qty: int, cp: int, ok: bool) -> None:
+        try:
+            await self.journal.rec(code, name, "sell", qty, cp, ok)
+        except Exception as e:
+            logger.error("Sell record failed (%s): %s", code, e)
+            await self.alarm(f"[매도 기록 오류] {name}({code}) {qty}주 {'매도 접수' if ok else '매도 실패'} — 거래 기록·체결 알림 중 오류: {e}")
+
+    # 알림 — 전송 실패는 로그만 (알림 채널 오류가 매도를 막지 않게)
+    async def alarm(self, text: str) -> None:
+        try:
+            await self.notifier.msg(text)
+        except Exception as e:
+            logger.error("Risk alert failed: %s", e)
 
     # 장 마감 전 보유 종목 일괄 매도 — 대기 매수 먼저 재대조 (마지막 스캔 뒤 체결분도 청산 대상)
     async def sellpos(self) -> None:
@@ -97,12 +112,13 @@ class RiskMonitor:
             name = info.get("name") or tracked.get("name") or self.names.get(code, code)
             result = await self.broker.sale(code, qty)
             cp = int(info.get("current_price", 0))
-            await self.journal.rec(code, name, "sell", qty, cp, result["success"])
+            # 접수되면 기록보다 먼저 보유에서 제거 — 기록 실패·취소로 남으면 60초 뒤 재시도가 같은 종목을 또 팖
             if result["success"]:
+                self.positions.drop(code)
                 avg = int(info.get("avg_price") or tracked.get("avg_price") or 0)
                 pnl = ((cp - avg) / avg * 100) if avg > 0 else None
                 wfout(code, "eod", cp, qty, pnl)
-                self.positions.drop(code)
             else:
                 self.positions.bought[code] = self.positions.acct(code, info)
                 self.positions.snap()
+            await self.record(code, name, qty, cp, result["success"])

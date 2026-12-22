@@ -1,6 +1,8 @@
+import asyncio
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -41,6 +43,23 @@ class JournalStub:
 
     async def rec(self, *a) -> None:
         self.recs.append(a)
+
+
+# 기록 실패 스텁 — 거래 파일 기록·체결 알림 중 예외 (디스크 가득 등)
+class FaultyJournal(JournalStub):
+    def __init__(self, err: BaseException) -> None:
+        super().__init__()
+        self.err = err
+
+    async def rec(self, *a) -> None:
+        self.recs.append(a)
+        raise self.err
+
+
+# 알림 실패 스텁 — 손절·익절 알림 전송 중 예외 (WS 브로드캐스트 중 접속 목록 변경 등)
+class FaultyNotifier(NotifierStub):
+    async def msg(self, text: str) -> None:
+        raise RuntimeError("Set changed size during iteration")
 
 
 # broker 스텁
@@ -123,6 +142,82 @@ class RiskMonitorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(broker.sold, [("005930", 2)])
         self.assertIn("005930", pos.dropped)
         self.assertEqual(journal.recs[0][4], 74200)
+
+    # 손절 매도 접수 뒤 기록이 실패해도 보유에서 제거 — 남으면 2초마다 같은 종목 재매도(수동 보유분까지)·알림 폭주
+    async def testslrecord(self):
+        async def sl(*_a, **_k):
+            return (True, -5.0, 66000)
+        rm_module.stoploss = sl
+        pos = PositionStub({"005930": {"name": "삼성", "qty": 1, "avg_price": 70000}})
+        broker = BrokerStub(66000)
+        notifier = NotifierStub()
+        r = RiskMonitor(broker, pos, FaultyJournal(OSError("disk full")), notifier, {})
+        with mock.patch.object(rm_module, "wfout", lambda *_a, **_k: None), \
+                self.assertLogs(level="ERROR"):
+            for _ in range(3):
+                await r.risk()
+        self.assertEqual(broker.sold, [("005930", 1)])
+        self.assertNotIn("005930", pos.bought)
+        self.assertTrue(any("[매도 기록 오류]" in m and "005930" in m for m in notifier.msgs))
+
+    # 익절도 같은 순서 — 기록 실패가 재매도로 번지지 않게
+    async def testtprecord(self):
+        async def sl(*_a, **_k):
+            return (False, 100.0, 140000)
+        rm_module.stoploss = sl
+        pos = PositionStub({"005930": {"name": "삼성", "qty": 2, "avg_price": 70000}})
+        broker = BrokerStub(140000)
+        notifier = NotifierStub()
+        r = RiskMonitor(broker, pos, FaultyJournal(OSError("disk full")), notifier, {})
+        with mock.patch.object(rm_module, "wfout", lambda *_a, **_k: None), \
+                self.assertLogs(level="ERROR"):
+            for _ in range(3):
+                await r.risk()
+        self.assertEqual(broker.sold, [("005930", 2)])
+        self.assertNotIn("005930", pos.bought)
+        self.assertTrue(any("[매도 기록 오류]" in m and "005930" in m for m in notifier.msgs))
+
+    # 기록 도중 태스크가 취소돼도(봇 중지) 매도 접수분은 이미 보유에서 빠져 있음 — 재기동 뒤 같은 종목 재매도 방지
+    async def testslcancel(self):
+        async def sl(*_a, **_k):
+            return (True, -5.0, 66000)
+        rm_module.stoploss = sl
+        pos = PositionStub({"005930": {"name": "삼성", "qty": 1, "avg_price": 70000}})
+        broker = BrokerStub(66000)
+        r = RiskMonitor(broker, pos, FaultyJournal(asyncio.CancelledError()), NotifierStub(), {})
+        with mock.patch.object(rm_module, "wfout", lambda *_a, **_k: None), \
+                self.assertRaises(asyncio.CancelledError):
+            await r.risk()
+        self.assertEqual(broker.sold, [("005930", 1)])
+        self.assertNotIn("005930", pos.bought)
+
+    # 손절 알림 전송이 실패해도 매도는 그 자리에서 진행 — 알림 채널 오류가 손절을 막지 않게
+    async def testslalert(self):
+        async def sl(*_a, **_k):
+            return (True, -5.0, 66000)
+        rm_module.stoploss = sl
+        pos = PositionStub({"005930": {"name": "삼성", "qty": 1, "avg_price": 70000}})
+        broker = BrokerStub(66000)
+        r = RiskMonitor(broker, pos, JournalStub(), FaultyNotifier(), {})
+        with mock.patch.object(rm_module, "wfout", lambda *_a, **_k: None), \
+                self.assertLogs(level="ERROR"):
+            await r.risk()
+        self.assertEqual(broker.sold, [("005930", 1)])
+        self.assertNotIn("005930", pos.bought)
+
+    # 익절 알림 전송이 실패해도 매도는 그 자리에서 진행
+    async def testtpalert(self):
+        async def sl(*_a, **_k):
+            return (False, 100.0, 140000)
+        rm_module.stoploss = sl
+        pos = PositionStub({"005930": {"name": "삼성", "qty": 2, "avg_price": 70000}})
+        broker = BrokerStub(140000)
+        r = RiskMonitor(broker, pos, JournalStub(), FaultyNotifier(), {})
+        with mock.patch.object(rm_module, "wfout", lambda *_a, **_k: None), \
+                self.assertLogs(level="ERROR"):
+            await r.risk()
+        self.assertEqual(broker.sold, [("005930", 2)])
+        self.assertNotIn("005930", pos.bought)
 
     # riskgate — 2초 스로틀
     async def testthrottle(self):

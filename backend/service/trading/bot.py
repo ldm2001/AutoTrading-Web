@@ -58,6 +58,8 @@ class Bot:
         self._warm_day: datetime.date | None = None
         # 예측 프리워밍 실패 뒤 다시 시도할 시각 (None이거나 지났으면 바로)
         self._warm_next: datetime.datetime | None = None
+        # 이미 알린 미추적 보유 — 기동 복원 대조·장중 잔고 점검이 같은 종목을 거듭 알리지 않음
+        self._strays: set[str] = set()
 
     # 보유 포지션 상태 (PositionBook 위임 — 공개/테스트 호환)
     @property
@@ -92,11 +94,13 @@ class Bot:
         self.journal.recovery()
 
         # 복원 대조 — 봇 미추적 보유 경보 (bot:state 유실·수동 보유 가시화), 실패해도 기동 계속
+        self._strays = set()
         try:
             stray = await self.positions.untracked()
             if stray:
                 names = ", ".join(f"{i.get('name') or self.names.get(c, c)}({c})" for c, i in stray.items())
                 await self.msg(f"[복원 대조] 봇 미추적 보유 {len(stray)}종목 — {names} (손절/익절/장마감 청산 제외)")
+                self._strays.update(stray)
         except Exception as e:
             logger.warning("Untracked holdings check failed: %s", e)
 
@@ -230,6 +234,19 @@ class Bot:
             self._warm_next = now + datetime.timedelta(seconds=_WARM_RETRY)
             logger.warning("Prediction pre-warm failed: %s", e)
 
+    # 장중 잔고 점검 — 추적 수량·평단을 잔고에 맞추고(분할·지연 체결), 새로 생긴 미추적 보유는 1회 경보, 실패는 로그만 (루프 계속)
+    async def checkup(self) -> None:
+        try:
+            items, _ = await self.broker.holdings()
+            self.positions.recon(items)
+            fresh = {c: i for c, i in items.items() if c not in self.bought and c not in self.pendbuys and c not in self._strays}
+            if fresh:
+                names = ", ".join(f"{i.get('name') or self.names.get(c, c)}({c}) {i.get('qty', 0)}주" for c, i in fresh.items())
+                await self.msg(f"[잔고 대조] 봇 미추적 보유 {len(fresh)}종목 — {names} (손절/익절/장마감 청산 제외, 수동 확인 필요)")
+                self._strays.update(fresh)
+        except Exception as e:
+            logger.warning("Holdings checkup failed: %s", e)
+
     # 장중 여부 (개장일 09:05~15:15, 한국 시각)
     def hours(self) -> bool:
         now = clock()
@@ -362,6 +379,7 @@ class Bot:
             await self.msg("\n".join(lines))
 
             last_eval_min = -1
+            last_check = None
             self._soldout = False
             self._sell_next = None
 
@@ -384,6 +402,12 @@ class Bot:
                 # 09:05 ~ 15:15
                 if t_start < now < t_sell:
 
+                    # 30분 구간마다 잔고 점검 — 손절 판단 전에 추적 수량을 잔고에 맞춤 (스캔이 길어 정각 10초를 넘겨도 거르지 않음)
+                    slot = (now.hour, now.minute // 30)
+                    if slot != last_check:
+                        last_check = slot
+                        await self.checkup()
+
                     # 손절/익절 체크 — riskgate가 2초 스로틀 적용
                     await self.riskgate()
 
@@ -391,10 +415,6 @@ class Bot:
                     if now.minute != last_eval_min and now.minute % 5 == 0:
                         last_eval_min = now.minute
                         await self.sweep()
-
-                    # 30분마다 잔고 갱신
-                    if now.minute % 30 == 0 and now.second < 10:
-                        items, _ = await self.broker.holdings()
 
                 # 장 마감 일괄 매도 (잔여 재시도) → 15:20 이후 종료
                 if await self.closeout(now):

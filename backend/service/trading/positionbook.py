@@ -89,6 +89,20 @@ class PositionBook:
                 self.pending_stops.pop(code, None)
         self.snap()
 
+    # 잔고로 추적 수량·평단 갱신 (분할·지연 체결 반영, 손절가 유지) — 잔고에 없는 종목은 빼지 않음 (조회 오류가 빈 잔고로 보일 수 있음)
+    def recon(self, items: dict[str, dict]) -> None:
+        changed = False
+        for code, tracked in list(self.bought.items()):
+            info = items.get(code)
+            if not info or int(info.get("qty") or 0) <= 0 or int(info.get("avg_price") or 0) <= 0:
+                continue
+            fresh = self.acct(code, info)
+            if fresh != tracked:
+                self.bought[code] = fresh
+                changed = True
+        if changed:
+            self.snap()
+
     # 계좌 보유 중 봇 미추적 종목 (상태 복원 유실·수동 보유 감지)
     async def untracked(self) -> dict[str, dict]:
         items, _ = await self.broker.holdings()

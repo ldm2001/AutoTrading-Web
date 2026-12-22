@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import sys
 import tempfile
@@ -8,6 +9,7 @@ from config import settings
 import service.trading.bot as bot_module
 import service.trading.entryengine as entry_module
 import service.trading.journal as journal_module
+import service.trading.riskmonitor as risk_module
 from service.trading.bot import Bot
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -57,6 +59,20 @@ class BrokerStub:
     async def sale(self, code: str, qty: int) -> dict:
         self.sells.append((code, qty))
         return {"success": self.sell_results.get(code, True)}
+
+
+# 장중 루프 1회차 시험대 — 손절·스캔은 비우고 장마감 판정에서 끝냄 (시각은 호출 쪽이 clock을 고정)
+def oneshot(bot: Bot) -> None:
+    async def idle() -> None:
+        return None
+
+    async def done(_now: datetime.datetime) -> bool:
+        return True
+
+    bot.running = True
+    bot.riskgate = idle
+    bot.sweep = idle
+    bot.closeout = done
 
 
 class TradingBotLogicTest(unittest.IsolatedAsyncioTestCase):
@@ -306,6 +322,201 @@ class TradingBotLogicTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("[장마감 청산 오류]" in m for m in captured))
         self.assertEqual(broker.sells, [("111111", 2)])
         self.assertEqual(bot.bought, {})
+
+    # 장마감 매도 접수 뒤 기록이 실패해도 그 종목은 보유에서 빼고 다음 종목 계속 — 남으면 60초 뒤 재시도가 같은 종목을 또 팖
+    async def testeodrecord(self):
+        broker = BrokerStub({
+            "111111": {"code": "111111", "name": "첫째", "qty": 2, "avg_price": 1000, "current_price": 1100},
+            "222222": {"code": "222222", "name": "둘째", "qty": 4, "avg_price": 2000, "current_price": 1900},
+        })
+        bot = Bot(broker, QueueStub(), {}, lambda: [])
+        bot.notifier.msg = noop
+        bot.bought = {
+            "111111": {"name": "첫째", "qty": 2, "avg_price": 1000},
+            "222222": {"name": "둘째", "qty": 4, "avg_price": 2000},
+        }
+
+        def full(_entry: dict) -> None:
+            raise OSError("disk full")
+
+        journal_module.traderec = full
+        with mock.patch.object(risk_module, "wfout", lambda *_a, **_k: None), \
+                self.assertLogs(level="ERROR"):
+            first = await bot.eod()
+            await bot.eod()
+
+        self.assertTrue(first)
+        self.assertEqual(broker.sells, [("111111", 2), ("222222", 4)])
+        self.assertEqual(bot.bought, {})
+
+    # 장마감 매도 기록 도중 취소돼도(봇 중지) 접수분은 이미 보유에서 빠짐 — 재기동 뒤 같은 종목 재매도 방지
+    async def testeodcancel(self):
+        broker = BrokerStub({
+            "111111": {"code": "111111", "name": "첫째", "qty": 2, "avg_price": 1000, "current_price": 1100},
+        })
+        bot = Bot(broker, QueueStub(), {}, lambda: [])
+        bot.notifier.msg = noop
+        bot.bought = {"111111": {"name": "첫째", "qty": 2, "avg_price": 1000}}
+
+        def cancel(_entry: dict) -> None:
+            raise asyncio.CancelledError()
+
+        journal_module.traderec = cancel
+        with mock.patch.object(risk_module, "wfout", lambda *_a, **_k: None), \
+                self.assertRaises(asyncio.CancelledError):
+            await bot.sellpos()
+
+        self.assertEqual(broker.sells, [("111111", 2)])
+        self.assertEqual(bot.bought, {})
+
+    # 장중 30분 잔고 점검이 분할·지연 체결 수량·평단을 추적에 반영(손절가 유지) — 스캔이 길어 정각 10초를 넘겨도 거르지 않음
+    async def testcheckup(self):
+        for stamp in (datetime.datetime(2026, 10, 22, 10, 30, 5), datetime.datetime(2026, 10, 22, 10, 30, 40)):
+            with self.subTest(stamp=stamp):
+                broker = BrokerStub({
+                    "111111": {"code": "111111", "name": "분할", "qty": 100, "avg_price": 1010, "current_price": 1000},
+                })
+                bot = Bot(broker, QueueStub(), {}, lambda: [])
+                captured: list[str] = []
+
+                async def cap(text: str) -> None:
+                    captured.append(text)
+
+                bot.msg = cap
+                bot.bought = {"111111": {"name": "분할", "qty": 30, "avg_price": 1000, "stop_price": 950}}
+                oneshot(bot)
+                with mock.patch.object(bot_module, "clock", lambda: stamp):
+                    await bot.loop()
+
+                self.assertEqual(bot.bought["111111"]["qty"], 100)
+                self.assertEqual(bot.bought["111111"]["avg_price"], 1010)
+                self.assertEqual(bot.bought["111111"]["stop_price"], 950)
+                # 추적 중인 종목은 미추적 경보 대상 아님
+                self.assertFalse([m for m in captured if m.startswith("[잔고 대조]")])
+
+    # 구간 첫 회차엔 잔고 점검이 손절 판단보다 먼저 — 분할 체결 잔량까지 한 번에 손절 (뒤면 추적분만 팔고 잔량은 미추적으로 남음)
+    async def testcheckorder(self):
+        broker = BrokerStub({
+            "111111": {"code": "111111", "name": "분할", "qty": 100, "avg_price": 1010, "current_price": 950},
+        })
+        bot = Bot(broker, QueueStub(), {}, lambda: [])
+        bot.msg = noop
+        bot.notifier.msg = noop
+        bot.bought = {"111111": {"name": "분할", "qty": 30, "avg_price": 1000, "stop_price": 960}}
+        oneshot(bot)
+        del bot.riskgate
+
+        async def hit(*_a, **_k):
+            return True, -5.9, 950
+
+        with mock.patch.object(bot_module, "clock", lambda: datetime.datetime(2026, 10, 22, 10, 30, 5)), \
+                mock.patch.object(risk_module, "stoploss", hit), \
+                mock.patch.object(risk_module, "wfout", lambda *_a, **_k: None):
+            await bot.loop()
+
+        self.assertEqual(broker.sells, [("111111", 100)])
+        self.assertEqual(bot.bought, {})
+
+    # 잔고 점검은 30분 구간당 1회 — 틱마다 도는 루프가 정각 10초 동안 잔고를 거듭 조회하지 않게
+    async def testcheckslot(self):
+        broker = BrokerStub()
+        healthy = broker.holdings
+        calls = {"n": 0}
+
+        async def counted():
+            calls["n"] += 1
+            return await healthy()
+
+        broker.holdings = counted
+        bot = Bot(broker, QueueStub(), {}, lambda: [])
+        bot.msg = noop
+        oneshot(bot)
+
+        # 손절 게이트 자리에서 틱 이벤트를 세워 회차 사이 5초 대기를 건너뜀
+        async def tick() -> None:
+            bot._tick_event.set()
+
+        rounds = {"n": 0}
+
+        async def third(_now: datetime.datetime) -> bool:
+            rounds["n"] += 1
+            return rounds["n"] >= 3
+
+        bot.riskgate = tick
+        bot.closeout = third
+        stamps = iter([
+            datetime.datetime(2026, 10, 22, 10, 30, 5),
+            datetime.datetime(2026, 10, 22, 10, 30, 7),
+            datetime.datetime(2026, 10, 22, 11, 0, 1),
+        ])
+        with mock.patch.object(bot_module, "clock", lambda: next(stamps)):
+            await bot.loop()
+
+        # 시작 요약 1회 + 30분 구간 두 개(10:30, 11:00)
+        self.assertEqual(calls["n"], 3)
+
+    # 잔고 점검 실패는 로그만 — 루프 밖으로 번지면 봇 비정상 정지·재시작 동안 손절 공백
+    async def testcheckfault(self):
+        broker = BrokerStub()
+        healthy = broker.holdings
+        calls = {"n": 0}
+
+        async def flaky():
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                raise RuntimeError("kis down")
+            return await healthy()
+
+        broker.holdings = flaky
+        bot = Bot(broker, QueueStub(), {}, lambda: [])
+        bot.msg = noop
+        oneshot(bot)
+        with mock.patch.object(bot_module, "clock", lambda: datetime.datetime(2026, 10, 22, 10, 30, 5)), \
+                self.assertLogs("service.trading.bot", level="WARNING"):
+            await bot.loop()
+
+        self.assertEqual(calls["n"], 2)
+
+    # 장중 잔고 점검이 새로 생긴 미추적 보유를 1회 경보 — 기동 때 알린 수동 보유·체결 반영 대기 중인 매수는 알리지 않음
+    async def teststray(self):
+        manual = {"code": "999999", "name": "수동보유", "qty": 3, "avg_price": 1000, "current_price": 1100}
+        broker = BrokerStub({"999999": manual})
+        bot = Bot(broker, QueueStub(), {}, lambda: [])
+        captured: list[str] = []
+
+        async def cap(text: str) -> None:
+            captured.append(text)
+
+        bot.msg = cap
+
+        async def quickloop() -> None:
+            return None
+
+        bot.loop = quickloop
+        # 지난 기동에서 알린 종목 기억 — 재기동 때 비워져야 오늘 새로 생긴 같은 종목도 알림
+        bot._strays = {"111111"}
+        with mock.patch.object(journal_module, "traderows", lambda: []):
+            await bot.boot()
+            await bot._task
+        del bot.loop
+
+        # 봇 청산 뒤 남은 잔량(분할 체결 뒤 손절 등) + 결과 불명 매수의 체결분
+        broker._holdings = {
+            "999999": manual,
+            "111111": {"code": "111111", "name": "잔량", "qty": 70, "avg_price": 1000, "current_price": 990},
+            "222222": {"code": "222222", "name": "대기", "qty": 5, "avg_price": 2000, "current_price": 2000},
+        }
+        bot.pendbuys = {"222222"}
+        oneshot(bot)
+        with mock.patch.object(bot_module, "clock", lambda: datetime.datetime(2026, 10, 22, 10, 30, 40)):
+            await bot.loop()
+            await bot.loop()
+
+        alerts = [m for m in captured if m.startswith("[잔고 대조]")]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("잔량(111111)", alerts[0])
+        self.assertNotIn("999999", alerts[0])
+        self.assertNotIn("222222", alerts[0])
 
     # 15:20 이후 잔여(보유·대기) 있으면 오버나이트 경보 후 종료 — 무경보면 다음 날 복원 대조로만 인지
     async def testleftover(self):
