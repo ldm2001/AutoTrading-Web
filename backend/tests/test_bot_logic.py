@@ -1,10 +1,12 @@
 import asyncio
+import contextlib
 import datetime
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+import httpx
 from config import settings
 import service.trading.bot as bot_module
 import service.trading.entryengine as entry_module
@@ -690,6 +692,129 @@ class TradingBotLogicTest(unittest.IsolatedAsyncioTestCase):
             journal_module.traderows = original_rows
 
         self.assertTrue(any("미추적" in m and "수동보유(999999)" in m for m in captured))
+
+    # 서버가 봇 꺼진 채 뜨면 보유 종목 경보 — 이 상태에선 손절·익절·장마감 청산이 돌지 않음 (이름이 비면 종목명 사전으로)
+    async def testidle(self):
+        broker = BrokerStub({
+            "999999": {"code": "999999", "name": "수동보유", "qty": 3, "avg_price": 1000, "current_price": 1100},
+            "888888": {"code": "888888", "name": "", "qty": 1, "avg_price": 500, "current_price": 500},
+        })
+        bot = Bot(broker, QueueStub(), {"888888": "사전이름"}, lambda: [])
+        captured: list[str] = []
+
+        async def cap(text: str) -> None:
+            captured.append(text)
+
+        bot.msg = cap
+        await bot.standby()
+
+        self.assertEqual(len(captured), 1)
+        self.assertTrue(captured[0].startswith("[봇 꺼진 채 기동]"))
+        self.assertIn("2종목", captured[0])
+        self.assertIn("수동보유(999999)", captured[0])
+        self.assertIn("사전이름(888888)", captured[0])
+
+    # 보유가 없으면 조용히 — 재기동마다 빈 경보가 쌓이면 진짜 경보가 묻힘
+    async def testflat(self):
+        bot = Bot(BrokerStub(), QueueStub(), {}, lambda: [])
+        captured: list[str] = []
+
+        async def cap(text: str) -> None:
+            captured.append(text)
+
+        bot.msg = cap
+        await bot.standby()
+
+        self.assertEqual(captured, [])
+
+    # 잔고 조회 실패·KIS 인증 실패면 '확인 못 함' 경보 — 조용히 넘기면 보유가 있어도 아무도 모름, 인증 실패 땐 토큰 재요청 없이
+    # httpx 상태 오류 문자열엔 요청 URL(CANO=계좌번호 전체)이 들어 있음 — 디스코드로는 오류 종류·상태 코드만
+    async def testblind(self):
+        req = httpx.Request("GET", "https://kis.invalid/uapi/domestic-stock/v1/trading/inquire-balance", params={"CANO": "12345678"})
+        for ready in (True, False):
+            with self.subTest(ready=ready):
+                broker = BrokerStub()
+                calls = {"n": 0}
+
+                async def down() -> tuple[dict[str, dict], dict]:
+                    calls["n"] += 1
+                    httpx.Response(500, request=req).raise_for_status()
+                    return {}, {}
+
+                broker.holdings = down
+                bot = Bot(broker, QueueStub(), {}, lambda: [])
+                captured: list[str] = []
+
+                async def cap(text: str) -> None:
+                    captured.append(text)
+
+                bot.msg = cap
+                watch = self.assertLogs("service.trading.bot", level="WARNING") if ready else contextlib.nullcontext()
+                with watch:
+                    await bot.standby(ready)
+
+                self.assertEqual(len(captured), 1)
+                self.assertTrue(captured[0].startswith("[기동 점검 실패]"))
+                self.assertIn("봇 꺼짐", captured[0])
+                self.assertNotIn("12345678", captured[0])
+                self.assertEqual(calls["n"], 1 if ready else 0)
+                if ready:
+                    self.assertIn("HTTPStatusError 500", captured[0])
+
+    # 봇이 이미 켜졌거나 조회 중에 켜지면 경보 없음 — 켜진 봇은 boot()의 복원 대조가 맡아 '봇 꺼짐' 경보는 오보
+    async def testbusy(self):
+        manual = {"code": "999999", "name": "수동보유", "qty": 3, "avg_price": 1000, "current_price": 1100}
+        for point in ("before", "during", "fault"):
+            with self.subTest(point=point):
+                broker = BrokerStub({"999999": manual})
+                bot = Bot(broker, QueueStub(), {}, lambda: [])
+                calls = {"n": 0}
+                held = broker.holdings
+
+                async def racing() -> tuple[dict[str, dict], dict]:
+                    calls["n"] += 1
+                    bot.running = True
+                    if point == "fault":
+                        raise RuntimeError("kis down")
+                    return await held()
+
+                broker.holdings = racing
+                captured: list[str] = []
+
+                async def cap(text: str) -> None:
+                    captured.append(text)
+
+                bot.msg = cap
+                if point == "before":
+                    bot.running = True
+                watch = self.assertLogs("service.trading.bot", level="WARNING") if point == "fault" else contextlib.nullcontext()
+                with watch:
+                    await bot.standby()
+
+                self.assertEqual(captured, [])
+                self.assertEqual(calls["n"], 0 if point == "before" else 1)
+
+    # 경보 전송이 실패해도 예외가 기동 쪽으로 번지지 않음 — 로그만
+    async def testmute(self):
+        manual = {"code": "999999", "name": "수동보유", "qty": 3, "avg_price": 1000, "current_price": 1100}
+
+        async def down() -> tuple[dict[str, dict], dict]:
+            raise RuntimeError("kis down")
+
+        async def broken(_text: str) -> None:
+            raise RuntimeError("ws send failed")
+
+        for point in ("held", "fault", "auth"):
+            with self.subTest(point=point):
+                broker = BrokerStub({"999999": manual})
+                if point == "fault":
+                    broker.holdings = down
+                bot = Bot(broker, QueueStub(), {}, lambda: [])
+                bot.msg = broken
+                with self.assertLogs("service.trading.bot", level="WARNING") as logs:
+                    await bot.standby(point != "auth")
+
+                self.assertTrue(any("Alert failed" in line for line in logs.output))
 
 if __name__ == "__main__":
     unittest.main()

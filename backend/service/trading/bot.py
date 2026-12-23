@@ -133,6 +133,29 @@ class Bot:
             self._task = None
         await self.msg("=== 자동매매 종료 ===")
 
+    # 기동 점검 — 서버가 봇 꺼진 채 뜨면(재배포·OOM·크래시 재시작) 보유 종목 경보, 이 상태에선 손절·익절·장마감 청산이 돌지 않음
+    async def standby(self, ready: bool = True) -> None:
+        if self.running:
+            return
+        if not ready:
+            await self.alarm("[기동 점검 실패] KIS 인증 실패 — 보유 확인 못 함, 봇 꺼짐 (손절/익절/장마감 청산 없음)")
+            return
+        try:
+            items, _ = await self.broker.holdings()
+        except Exception as e:
+            logger.warning("Standby holdings check failed: %s", e)
+            # 조회 중 봇이 켜졌으면 '봇 꺼짐'은 오보 — 켜진 봇은 boot()의 복원 대조가 맡음
+            if not self.running:
+                # httpx 상태 오류 문자열엔 요청 URL(CANO=계좌번호 전체)이 들어 있어 디스코드엔 종류·상태 코드만
+                code = getattr(getattr(e, "response", None), "status_code", None)
+                kind = f"{type(e).__name__} {code}" if code else type(e).__name__
+                await self.alarm(f"[기동 점검 실패] 잔고 조회 실패({kind}) — 보유 확인 못 함, 봇 꺼짐 (손절/익절/장마감 청산 없음)")
+            return
+        if not items or self.running:
+            return
+        names = ", ".join(f"{i.get('name') or self.names.get(c, c)}({c})" for c, i in items.items())
+        await self.alarm(f"[봇 꺼진 채 기동] 보유 {len(items)}종목 — {names} (손절/익절/장마감 청산 없음 — 봇 시작 또는 직접 확인)")
+
     # 현재 봇 상태 반환 (실행 여부, 보유 종목, 오늘 거래 내역)
     def status(self) -> dict:
         return {

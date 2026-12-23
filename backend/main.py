@@ -73,14 +73,17 @@ async def lifespan(app: FastAPI):
     bot.ontrade = manager.trade
 
     task = asyncio.create_task(priceloop()) if kis_ok else None
+    # 봇은 수동 시작 — 꺼진 채 뜨면 보유 종목 경보 (잔고 조회가 기동·헬스체크를 막지 않게 백그라운드)
+    probe = asyncio.create_task(bot.standby(kis_ok))
     yield
 
-    if task:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+    for job in (task, probe):
+        if job:
+            job.cancel()
+            try:
+                await job
+            except asyncio.CancelledError:
+                pass
     if bot.running:
         await bot.shutdown()
     # 봇 종료 메시지까지 drain 후 큐 정리
