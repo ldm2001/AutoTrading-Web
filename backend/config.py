@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     elasticsearch_url: str = "http://localhost:9200"
     api_key: str = ""
     redis_password: str = ""
+    ui_origins: str = ""              # 화면을 여는 주소 추가분 (쉼표 구분) — 기본 주소 목록과 해석은 api/security.py
 
     symbol_list: list[str] = ["005930", "373220", "035720", "000660"]
     target_buy_count: int = 3

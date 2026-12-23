@@ -4,6 +4,7 @@ import sys
 import unittest
 from pathlib import Path
 from unittest import mock
+import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -228,6 +229,63 @@ class BotSupervisorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(loops["n"], 4)
         self.assertTrue(bot.crashed)
         self.assertTrue(any("재시작 포기" in m for m in captured))
+
+    # T15 — 감독 경보(비정상 정지·재시작·포기) 전송이 실패해도 재시작·crashed 판정은 그대로 — 예외가 새면 장중에도 재시작 없이 crashed=False로 끝나 정상 정지처럼 보임
+    async def testt15(self):
+        async def down(_text: str) -> None:
+            raise RuntimeError("Set changed size during iteration")
+
+        for point in ("restart", "off", "giveup"):
+            with self.subTest(point=point):
+                settings.bot_restart_on_crash = point != "off"
+                bot_module._BACKOFF = (0, 0, 0)
+                bot = botrig()
+                bot.hours = lambda: True
+                bot.redo = lambda: None
+                bot.pend = noop
+                bot.msg = down
+                loops = {"n": 0}
+
+                # 포기 시험은 매번, 나머지는 첫 회차만 예외
+                async def flaky() -> None:
+                    loops["n"] += 1
+                    if point == "giveup" or loops["n"] == 1:
+                        raise RuntimeError("kis down")
+
+                bot.loop = flaky
+                with self.assertLogs("service.trading.bot", level="WARNING"):
+                    await bot.supervisor()
+
+                self.assertEqual(loops["n"], {"restart": 2, "off": 1, "giveup": 4}[point])
+                self.assertEqual(bot.crashed, point != "restart")
+                self.assertFalse(bot.running)
+
+    # T16 — 비정상 정지 경보엔 예외 종류·상태 코드만 — httpx 상태 오류 문자열의 요청 URL(CANO=계좌번호 전체)이 디스코드로 새지 않게
+    async def testt16(self):
+        settings.bot_restart_on_crash = False
+        bot = botrig()
+        bot.bought = {"005930": {"name": "삼성전자", "qty": 1, "avg_price": 70000}}
+        captured: list[str] = []
+
+        # msg 캡처
+        async def cap(text: str) -> None:
+            captured.append(text)
+
+        bot.msg = cap
+        req = httpx.Request("GET", "https://kis.invalid/uapi/domestic-stock/v1/trading/inquire-balance", params={"CANO": "12345678"})
+
+        # 잔고 조회 HTTP 500이 루프 밖으로 번진 상황
+        async def leak() -> None:
+            httpx.Response(500, request=req).raise_for_status()
+
+        bot.loop = leak
+        with self.assertLogs("service.trading.bot", level="ERROR"):
+            await bot.supervisor()
+
+        alert = next(m for m in captured if m.startswith("[봇 비정상 정지]"))
+        self.assertNotIn("12345678", alert)
+        self.assertIn("HTTPStatusError 500", alert)
+        self.assertIn("삼성전자(005930)", alert)
 
     # T11 — FR-08: start→자연종료→start 반복 시 tick 핸들러 누적 없음
     async def testt11(self):

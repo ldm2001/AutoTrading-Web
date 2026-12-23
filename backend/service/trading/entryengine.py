@@ -5,6 +5,7 @@ import secrets
 from pathlib import Path
 from config import settings
 from service.market.holidays import clock
+from service.trading.notifier import errkind
 from service.trading.regime import regime as mktregime
 from service.trading.research import wfin, wfverdict
 from service.trading.strategy import poolgate, verdict
@@ -168,7 +169,7 @@ class EntryEngine:
                     self.positions.pending_stops[sym] = sp
                 try:
                     await self.notifier.msg(
-                        f"[매수 결과 불명] {self.names.get(sym, sym)}({sym}) {qty}주 — {e} · 잔고 확인 전까지 재매수 안 함"
+                        f"[매수 결과 불명] {self.names.get(sym, sym)}({sym}) {qty}주 — {errkind(e)} · 잔고 확인 전까지 재매수 안 함"
                     )
                 except Exception as alert_err:
                     logger.error(f"Buy alert failed ({sym}): {alert_err}")

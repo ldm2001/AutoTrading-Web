@@ -7,6 +7,7 @@ import threading
 import unittest
 from pathlib import Path
 from unittest import mock
+import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -79,6 +80,14 @@ class TimeoutStub(BrokerStub):
 class BlindStub(PositionStub):
     async def pos(self, code: str, stop_price=None) -> dict | None:
         raise RuntimeError("holdings down")
+
+
+# 접수 직후 잔고 조회가 HTTP 500으로 실패하는 포지션 스텁 — httpx 오류 문자열엔 요청 URL(CANO=계좌번호 전체)이 들어 있음
+class LeakStub(PositionStub):
+    async def pos(self, code: str, stop_price=None) -> dict | None:
+        req = httpx.Request("GET", "https://kis.invalid/uapi/domestic-stock/v1/trading/inquire-balance", params={"CANO": "12345678"})
+        httpx.Response(500, request=req).raise_for_status()
+        return None
 
 
 # 거래 기록 쓰기가 실패하는 기록 스텁 (디스크 가득 참)
@@ -187,6 +196,19 @@ class EntryEngineTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("005930", pos.pending_buys)
         self.assertEqual(pos.pending_stops.get("005930"), 900)
         self.assertTrue(any("결과 불명" in m for m in notifier.msgs))
+
+    # 결과 불명 경보엔 예외 종류·상태 코드만 — 잔고 조회 실패 문자열의 계좌번호가 디스코드로 새지 않게 (원문은 로그에만)
+    async def testcano(self):
+        entry_module.verdict = buysig(settings.buy_score_threshold + 10)
+        pos = LeakStub()
+        notifier = NotifierStub()
+        e = EntryEngine(BrokerStub(), pos, JournalStub(), notifier, {})
+        with self.assertLogs("service.trading.entryengine", level="ERROR"):
+            await e.ent("005930", 10_000)
+        alert = next(m for m in notifier.msgs if "결과 불명" in m)
+        self.assertNotIn("12345678", alert)
+        self.assertIn("HTTPStatusError 500", alert)
+        self.assertIn("005930", pos.pending_buys)
 
     # 주문 전 예외(평가 실패)는 미주문 → pending 해제, 결과 불명 경보 없음 (다음 sweep에 다시 평가)
     async def testevalfault(self):

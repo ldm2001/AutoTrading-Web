@@ -2,6 +2,7 @@
 import logging
 import time
 from config import settings
+from service.trading.notifier import errkind
 from service.trading.stoploss import stoploss
 from service.trading.research import wfout
 
@@ -90,7 +91,7 @@ class RiskMonitor:
             await self.journal.rec(code, name, "sell", qty, cp, ok)
         except Exception as e:
             logger.error("Sell record failed (%s): %s", code, e)
-            await self.alarm(f"[매도 기록 오류] {name}({code}) {qty}주 {'매도 접수' if ok else '매도 실패'} — 거래 기록·체결 알림 중 오류: {e}")
+            await self.alarm(f"[매도 기록 오류] {name}({code}) {qty}주 {'매도 접수' if ok else '매도 실패'} — 거래 기록·체결 알림 중 오류: {errkind(e)}")
 
     # 알림 — 전송 실패는 로그만 (알림 채널 오류가 매도를 막지 않게)
     async def alarm(self, text: str) -> None:

@@ -1,4 +1,5 @@
 import re
+import sys
 import unittest
 from pathlib import Path
 
@@ -6,6 +7,10 @@ try:
     import yaml
 except ImportError:
     yaml = None
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from api.security import ALLOWED_ORIGINS
 
 # 저장소 루트의 compose — 백엔드 이미지 안에는 없으므로 그때는 건너뜀
 _COMPOSE = Path(__file__).resolve().parents[2] / "docker-compose.yml"
@@ -35,6 +40,21 @@ class ComposeTest(unittest.TestCase):
         for name, port in ports:
             with self.subTest(service=name, port=port):
                 self.assertEqual(host(port), "127.0.0.1")
+
+    # 화면을 여는 주소가 Origin 허용 목록에 있음 — 없으면 조회만 되고 주문·봇 조작이 전부 403
+    # nginx는 3443(https)에서만 화면을 주고 3000은 https로 돌려보냄
+    def testorigin(self):
+        if yaml is None or not _COMPOSE.exists():
+            self.skipTest("compose 파일 또는 PyYAML 없음")
+        doc = yaml.safe_load(_COMPOSE.read_text(encoding="utf-8"))
+        ports = [plain(str(port)).split(":") for port in doc["services"]["frontend"]["ports"]]
+        sites = [(addr, outer) for addr, outer, inner in ports if inner == "3443"]
+        self.assertTrue(sites)
+        for addr, outer in sites:
+            tail = "" if outer == "443" else f":{outer}"
+            for name in (addr, "localhost"):
+                with self.subTest(name=name, port=outer):
+                    self.assertIn(f"https://{name}{tail}", ALLOWED_ORIGINS)
 
 
 if __name__ == "__main__":

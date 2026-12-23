@@ -139,7 +139,7 @@ services:
       context: ./frontend
     ports:
       # 루프백에만 게시 — nginx가 API 키를 붙여 주므로 포트에 닿기만 하면 실계좌 주문 가능
-      # 다른 기기에서 쓰려면 .env의 UI_BIND에 Tailscale·VPN 주소를 지정 (0.0.0.0·공인 IP 금지)
+      # 다른 기기에서 쓰려면 .env의 UI_BIND에 Tailscale·VPN 주소를 지정 (0.0.0.0·공인 IP 금지), 여는 주소는 UI_ORIGINS에도 추가
       - "${UI_BIND:-127.0.0.1}:3001:3000"
       - "${UI_BIND:-127.0.0.1}:443:3443"
     environment:

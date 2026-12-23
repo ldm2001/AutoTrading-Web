@@ -51,7 +51,8 @@ export async function listq() {
 
 // 봇 명령 HTTP 상태 → 사용자 에러 메시지 매핑
 function berr(status: number, detail: string, action: 'start' | 'stop') {
-	if (status === 403) {
+	// 403은 두 가지 — API 키 불일치는 아래 문구, 허용되지 않은 접속 주소는 서버 안내(detail) 그대로
+	if (status === 403 && detail.includes('API key')) {
 		return action === 'start'
 			? '서버 API_KEY 인증에 실패해 자동매매를 시작할 수 없습니다.'
 			: '서버 API_KEY 인증에 실패해 자동매매를 중지할 수 없습니다.';

@@ -32,10 +32,10 @@ class WS:
         self.trade_clients.add(ws)
         ws_clients.labels(channel="trade").set(len(self.trade_clients))
 
-    # 연결된 클라이언트에 데이터 브로드캐스트
+    # 연결된 클라이언트에 데이터 브로드캐스트 — 목록 사본을 돎 (전송 대기 중 다른 브라우저가 접속·끊기면 집합이 바뀌어 예외가 봇 알림 경로로 번짐)
     async def cast(self, clients: set[WebSocket], data: dict) -> None:
         dead = []
-        for ws in clients:
+        for ws in list(clients):
             try:
                 await ws.send_json(data)
             except Exception:

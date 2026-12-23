@@ -3,6 +3,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -75,6 +76,29 @@ class NoticeIsolationTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(discord._dropped, 50)
         self.assertEqual(discord._queue.qsize(), discord._MAXSIZE)
+
+
+# 경보용 예외 요약 — 종류·HTTP 상태 코드만 (KIS 조회 오류 원문엔 요청 URL과 계좌번호 전체가 들어 있음)
+class KindTest(unittest.TestCase):
+    def testkind(self):
+        import httpx
+        from service.trading.notifier import errkind
+        req = httpx.Request(
+            "GET", "https://kis.invalid/uapi/domestic-stock/v1/trading/inquire-psbl-order",
+            params={"CANO": "12345678"},
+        )
+        # 상태 코드 자리에 정수가 아닌 값이 든 예외 — 종류만 (경보엔 이름과 정수 코드 말고는 싣지 않음)
+        odd = RuntimeError("CANO=12345678")
+        odd.response = SimpleNamespace(status_code="CANO=12345678")
+        cases = [
+            (httpx.HTTPStatusError("boom CANO=12345678", request=req, response=httpx.Response(503, request=req)), "HTTPStatusError 503"),
+            (httpx.ReadTimeout("timed out", request=req), "ReadTimeout"),
+            (RuntimeError("CANO=12345678"), "RuntimeError"),
+            (odd, "RuntimeError"),
+        ]
+        for i, (err, want) in enumerate(cases):
+            with self.subTest(case=i, want=want):
+                self.assertEqual(errkind(err), want)
 
 
 if __name__ == "__main__":

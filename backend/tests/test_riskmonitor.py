@@ -177,6 +177,22 @@ class RiskMonitorTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("005930", pos.bought)
         self.assertTrue(any("[매도 기록 오류]" in m and "005930" in m for m in notifier.msgs))
 
+    # 매도 기록 오류 경보엔 예외 종류만 — 예외 원문(계좌번호가 섞일 수 있음)은 로그에만
+    async def testcano(self):
+        async def sl(*_a, **_k):
+            return (True, -5.0, 66000)
+        rm_module.stoploss = sl
+        pos = PositionStub({"005930": {"name": "삼성", "qty": 1, "avg_price": 70000}})
+        notifier = NotifierStub()
+        r = RiskMonitor(BrokerStub(66000), pos, FaultyJournal(OSError("disk full CANO=12345678")), notifier, {})
+        with mock.patch.object(rm_module, "wfout", lambda *_a, **_k: None), \
+                self.assertLogs(level="ERROR"):
+            await r.risk()
+        alert = next(m for m in notifier.msgs if m.startswith("[매도 기록 오류]"))
+        self.assertNotIn("12345678", alert)
+        self.assertIn("OSError", alert)
+        self.assertIn("005930", alert)
+
     # 기록 도중 태스크가 취소돼도(봇 중지) 매도 접수분은 이미 보유에서 빠져 있음 — 재기동 뒤 같은 종목 재매도 방지
     async def testslcancel(self):
         async def sl(*_a, **_k):

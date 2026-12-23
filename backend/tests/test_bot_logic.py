@@ -325,6 +325,74 @@ class TradingBotLogicTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(broker.sells, [("111111", 2)])
         self.assertEqual(bot.bought, {})
 
+    # 장마감 알림이 실패해도(웹소켓 방송 중 접속 변경 등) 청산·재시도·종료 판정은 그대로 — 예외가 루프로 번지면 15:15 이후라 재시작 없이 보유째 오버나이트
+    async def testeodmute(self):
+        async def down(_text: str) -> None:
+            raise RuntimeError("Set changed size during iteration")
+
+        for point in ("start", "fault", "exit"):
+            with self.subTest(point=point):
+                broker = BrokerStub({
+                    "111111": {"code": "111111", "name": "보유", "qty": 2, "avg_price": 1000, "current_price": 1100},
+                })
+                healthy = broker.holdings
+                calls = {"n": 0}
+
+                async def flaky():
+                    calls["n"] += 1
+                    if point == "fault" and calls["n"] == 1:
+                        raise RuntimeError("kis down")
+                    return await healthy()
+
+                broker.holdings = flaky
+                bot = Bot(broker, QueueStub(), {}, lambda: [])
+                bot.notifier.msg = down
+                bot.bought = {"111111": {"name": "보유", "qty": 2, "avg_price": 1000}}
+                day = datetime.datetime(2026, 10, 22)
+                with mock.patch.object(risk_module, "wfout", lambda *_a, **_k: None), \
+                        self.assertLogs(level="WARNING"):
+                    if point == "exit":
+                        done = await bot.closeout(day.replace(hour=15, minute=20, second=1))
+                    else:
+                        await bot.closeout(day.replace(hour=15, minute=15, second=5))
+                        await bot.closeout(day.replace(hour=15, minute=16, second=5))
+
+                if point == "exit":
+                    self.assertTrue(done)
+                else:
+                    self.assertEqual(broker.sells, [("111111", 2)])
+                    self.assertEqual(bot.bought, {})
+
+    # 경보엔 예외 종류·상태 코드만 — httpx 상태 오류 문자열엔 요청 URL(CANO=계좌번호 전체)이 들어 있어 디스코드로 새면 안 됨
+    async def testcano(self):
+        req = httpx.Request("GET", "https://kis.invalid/uapi/domestic-stock/v1/trading/inquire-balance", params={"CANO": "12345678"})
+
+        async def leak(*_a, **_k):
+            httpx.Response(500, request=req).raise_for_status()
+
+        tags = {"sweep": "[매수 스캔 건너뜀]", "eod": "[장마감 청산 오류]", "summary": "[시작 요약 실패]"}
+        for point, tag in tags.items():
+            with self.subTest(point=point):
+                broker = BrokerStub()
+                broker.index_rows = [{"code": "KOSPI", "change_percent": 0.1}]
+                if point == "eod":
+                    broker.holdings = leak
+                else:
+                    broker.cash = leak
+                bot = Bot(broker, QueueStub(), {}, lambda: ["111111"])
+                captured: list[str] = []
+
+                async def cap(text: str) -> None:
+                    captured.append(text)
+
+                bot.notifier.msg = cap
+                with self.assertLogs("service.trading.bot", level="WARNING"):
+                    await {"sweep": bot.sweep, "eod": bot.eod, "summary": bot.summary}[point]()
+
+                alert = next(m for m in captured if m.startswith(tag))
+                self.assertNotIn("12345678", alert)
+                self.assertIn("HTTPStatusError 500", alert)
+
     # 장마감 매도 접수 뒤 기록이 실패해도 그 종목은 보유에서 빼고 다음 종목 계속 — 남으면 60초 뒤 재시도가 같은 종목을 또 팖
     async def testeodrecord(self):
         broker = BrokerStub({

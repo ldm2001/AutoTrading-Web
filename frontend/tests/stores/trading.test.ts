@@ -45,6 +45,17 @@ test('bon reports API key failures and refreshes visible bot status', async () =
 	assert.deepEqual(get(tradingStatus), statusBody);
 });
 
+test('bon shows the server guidance when the page address is not allowed', async () => {
+	const detail = '허용되지 않은 접속 주소입니다 (https://100.64.0.1) — 서버 .env의 UI_ORIGINS에 추가하세요.';
+
+	globalThis.fetch = async (input) =>
+		String(input) === '/api/trading/bot/start'
+			? jsonr({ detail }, 403)
+			: jsonr({ is_running: false, bought_list: [], today_trades: [], watch_count: 0 });
+
+	assert.deepEqual(await bon(), { ok: false, status: 403, error: detail });
+});
+
 test('hdrs does not send browser-stored API keys', () => {
 	const previousLocalStorage = globalThis.localStorage;
 	globalThis.localStorage = {

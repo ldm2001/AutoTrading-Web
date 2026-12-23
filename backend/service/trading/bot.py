@@ -4,7 +4,7 @@ import datetime
 import logging
 from collections.abc import Callable
 from config import settings
-from service.trading.notifier import Notifier
+from service.trading.notifier import Notifier, errkind
 from service.kis import KIS, NAMES, kis
 from service.trading.entryengine import EntryEngine
 from service.trading.journal import TradeJournal
@@ -147,9 +147,7 @@ class Bot:
             # 조회 중 봇이 켜졌으면 '봇 꺼짐'은 오보 — 켜진 봇은 boot()의 복원 대조가 맡음
             if not self.running:
                 # httpx 상태 오류 문자열엔 요청 URL(CANO=계좌번호 전체)이 들어 있어 디스코드엔 종류·상태 코드만
-                code = getattr(getattr(e, "response", None), "status_code", None)
-                kind = f"{type(e).__name__} {code}" if code else type(e).__name__
-                await self.alarm(f"[기동 점검 실패] 잔고 조회 실패({kind}) — 보유 확인 못 함, 봇 꺼짐 (손절/익절/장마감 청산 없음)")
+                await self.alarm(f"[기동 점검 실패] 잔고 조회 실패({errkind(e)}) — 보유 확인 못 함, 봇 꺼짐 (손절/익절/장마감 청산 없음)")
             return
         if not items or self.running:
             return
@@ -315,7 +313,7 @@ class Bot:
                 await asyncio.sleep(1)
         except Exception as e:
             logger.warning("Buy scan failed: %s", e)
-            await self.alarm(f"[매수 스캔 건너뜀] {e} — 손절 감시는 계속, 다음 5분 스캔에서 다시 시도")
+            await self.alarm(f"[매수 스캔 건너뜀] {errkind(e)} — 손절 감시는 계속, 다음 5분 스캔에서 다시 시도")
 
     # 장마감 청산 1회 시도 — 예외는 경보 후 False (루프로 전파되면 15:15 이후라 재시작 없이 종료), 잔여 없으면 True
     async def eod(self) -> bool:
@@ -323,18 +321,19 @@ class Bot:
             await self.sellpos()
         except Exception as e:
             logger.exception("EOD liquidation failed")
-            await self.msg(f"[장마감 청산 오류] {e} — {_EOD_RETRY}초 후 재시도")
+            await self.alarm(f"[장마감 청산 오류] {errkind(e)} — {_EOD_RETRY}초 후 재시도")
             return False
         return not (self.bought or self.pendbuys)
 
     # 장마감 청산 + 종료 판정 — 15:15~15:20 잔여 있으면 재시도, 15:20 이후 잔여 경보 후 True (루프 종료)
+    # 알림은 전부 alarm — 전송 예외가 루프로 번지면 15:15 이후라 재시작 없이 청산 전에 끝나 보유째 오버나이트
     async def closeout(self, now: datetime.datetime) -> bool:
         t_sell = now.replace(hour=15, minute=15, second=0, microsecond=0)
         t_exit = now.replace(hour=15, minute=20, second=0, microsecond=0)
         if t_sell < now < t_exit and not self._soldout:
             if self._sell_next is None or now >= self._sell_next:
                 if self._sell_next is None:
-                    await self.msg("[장마감] 보유 종목 일괄 매도")
+                    await self.alarm("[장마감] 보유 종목 일괄 매도")
                 self._sell_next = now + datetime.timedelta(seconds=_EOD_RETRY)
                 self._soldout = await self.eod()
         if now > t_exit:
@@ -343,8 +342,8 @@ class Bot:
                 for c in sorted(set(self.bought) | self.pendbuys)
             ]
             if left:
-                await self.msg(f"[장마감 청산 미완료] {', '.join(left)} — 오버나이트 보유, 수동 확인 필요")
-            await self.msg("프로그램을 종료합니다.")
+                await self.alarm(f"[장마감 청산 미완료] {', '.join(left)} — 오버나이트 보유, 수동 확인 필요")
+            await self.alarm("프로그램을 종료합니다.")
             return True
         return False
 
@@ -366,15 +365,16 @@ class Bot:
                         attempts = 0
                     held = ", ".join(f"{v.get('name', k)}({k})" for k, v in self.bought.items()) or "없음"
                     logger.exception("Bot crashed")
-                    await self.msg(f"[봇 비정상 정지] {e} — 보유: {held}")
+                    # 경보 전송 예외가 새면 재시작도 crashed 표시도 없이 끝나 정상 정지처럼 보임 — 전부 alarm
+                    await self.alarm(f"[봇 비정상 정지] {errkind(e)} — 보유: {held}")
                     giveup = attempts >= len(_BACKOFF)
                     if not settings.bot_restart_on_crash or giveup or not self.hours():
                         self.crashed = True
                         if giveup:
-                            await self.msg(f"[봇 재시작 포기] {len(_BACKOFF)}회 초과 — 수동 확인 필요")
+                            await self.alarm(f"[봇 재시작 포기] {len(_BACKOFF)}회 초과 — 수동 확인 필요")
                         break
                     attempts += 1
-                    await self.msg(f"[봇 재시작 {attempts}/{len(_BACKOFF)}] {_BACKOFF[attempts - 1]}초 후 재시도")
+                    await self.alarm(f"[봇 재시작 {attempts}/{len(_BACKOFF)}] {_BACKOFF[attempts - 1]}초 후 재시도")
                     await asyncio.sleep(_BACKOFF[attempts - 1])
                     self.redo()
                     # 재대조 실패가 재시작을 막지 않게 — 다음 스캔 sweep()이 다시 재대조
@@ -421,7 +421,7 @@ class Bot:
             await self.msg("\n".join(lines))
         except Exception as e:
             logger.warning("Start summary failed: %s", e)
-            await self.alarm(f"[시작 요약 실패] {e} — 손절 감시는 계속")
+            await self.alarm(f"[시작 요약 실패] {errkind(e)} — 손절 감시는 계속")
 
     # 메인 루프
     async def loop(self) -> None:

@@ -9,13 +9,13 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from prometheus_fastapi_instrumentator import Instrumentator
 from config import settings
 from api import stock_router, trade_router, ws_router, ai_router, predict_router, backtest_router, manager, priceloop
-from api.security import ALLOWED_ORIGINS, MUTATING_METHODS, csrfok
+from api.security import ALLOWED_ORIGINS, MUTATING_METHODS, csrfok, origins
 from api.limiter import limiter
 from service.trading.bot import bot
 from service.kis import kis
@@ -110,8 +110,14 @@ class SecurityHeaders(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         # CSRF: 상태 변경 요청 시 Origin 검증, Origin 부재 시 X-API-Key 헤더 필수
         if request.method in _MUTATING_METHODS:
-            if not csrfok(request.headers.get("origin"), request.headers.get("x-api-key")):
-                return Response("Forbidden: origin or api key required", status_code=403)
+            origin = request.headers.get("origin")
+            if not csrfok(origin, request.headers.get("x-api-key")):
+                # 화면은 detail을 그대로 보여 줌 — 평문이면 주문 패널이 '네트워크 오류'로 표시
+                detail = (
+                    f"허용되지 않은 접속 주소입니다 ({origin[:200]}) — 서버 .env의 UI_ORIGINS에 추가하세요."
+                    if origin else "Origin 또는 X-API-Key 헤더가 필요합니다."
+                )
+                return JSONResponse({"detail": detail}, status_code=403)
 
         response: Response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -136,6 +142,11 @@ def appfactory() -> FastAPI:
 
     # 보안 헤더 미들웨어 등록
     app.add_middleware(SecurityHeaders)
+
+    # 허용 오리진 기록 — 여기 없는 주소로 연 화면은 조회만 되고 주문·봇 조작·실시간 시세가 막힘
+    logger.info("허용 Origin: %s", ", ".join(sorted(_ALLOWED_ORIGINS)))
+    for item in origins(settings.ui_origins)[1]:
+        logger.error("UI_ORIGINS에서 못 읽은 값 %r 무시 — https://주소[:포트] 모양으로 적어야 함", item)
 
     # CORS 미들웨어 등록
     app.add_middleware(
