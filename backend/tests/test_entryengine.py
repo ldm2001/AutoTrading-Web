@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import datetime
 import json
 import sys
@@ -6,6 +7,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 import httpx
 
@@ -14,10 +16,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config import settings
 import service.ai.predict as predict_module
 import service.trading.entryengine as entry_module
+import service.trading.notifier as notifier_module
 import service.trading.research as research_module
 from service.ai.predict import Predictor
 from service.infra.ttl_cache import TTLCache
 from service.trading.entryengine import EntryEngine
+from service.trading.notifier import Notifier
+from service.trading.positionbook import PositionBook
 from tests.test_gate import poolstub
 
 
@@ -30,18 +35,14 @@ class NotifierStub:
         self.msgs.append(text)
 
 
-# 포지션 스텁 — pos_result가 있으면 잔고 반영된 것으로 등록
-class PositionStub:
+# 실제 장부에 가짜 잔고만 물림 — pos_result가 있으면 그 종목이 잔고에 보임
+class PositionStub(PositionBook):
     def __init__(self, pos_result: dict | None = None) -> None:
-        self.bought: dict[str, dict] = {}
-        self.pending_buys: set[str] = set()
-        self.pending_stops: dict[str, float] = {}
+        super().__init__(SimpleNamespace(cache=SimpleNamespace(redis=None), holdings=self.holdings), {})
         self._pos_result = pos_result
 
-    async def pos(self, code: str, stop_price=None) -> dict | None:
-        if self._pos_result is not None:
-            self.bought[code] = self._pos_result
-        return self._pos_result
+    async def holdings(self) -> tuple[dict, dict]:
+        return {"005930": self._pos_result} if self._pos_result else {}, {}
 
 
 # 기록 스텁
@@ -78,16 +79,16 @@ class TimeoutStub(BrokerStub):
 
 # 접수 직후 잔고 조회가 실패하는 포지션 스텁
 class BlindStub(PositionStub):
-    async def pos(self, code: str, stop_price=None) -> dict | None:
+    async def holdings(self) -> tuple[dict, dict]:
         raise RuntimeError("holdings down")
 
 
 # 접수 직후 잔고 조회가 HTTP 500으로 실패하는 포지션 스텁 — httpx 오류 문자열엔 요청 URL(CANO=계좌번호 전체)이 들어 있음
 class LeakStub(PositionStub):
-    async def pos(self, code: str, stop_price=None) -> dict | None:
+    async def holdings(self) -> tuple[dict, dict]:
         req = httpx.Request("GET", "https://kis.invalid/uapi/domestic-stock/v1/trading/inquire-balance", params={"CANO": "12345678"})
         httpx.Response(500, request=req).raise_for_status()
-        return None
+        return {}, {}
 
 
 # 거래 기록 쓰기가 실패하는 기록 스텁 (디스크 가득 참)
@@ -136,12 +137,45 @@ class EntryEngineTest(unittest.IsolatedAsyncioTestCase):
         pos = PositionStub(pos_result={"name": "삼성", "qty": 10, "avg_price": 1000})
         broker = BrokerStub()
         journal = JournalStub()
-        e = EntryEngine(broker, pos, journal, NotifierStub(), {})
+        notifier = NotifierStub()
+        e = EntryEngine(broker, pos, journal, notifier, {})
         await e.ent("005930", 10_000)
         self.assertEqual(broker.buys, [("005930", 10)])
         self.assertIn("005930", pos.bought)
         self.assertEqual(len(journal.recs), 1)
         self.assertNotIn("005930", pos.pending_buys)
+        self.assertEqual(pos.buying, {})
+        # 바로 체결이 보였으면 반영 대기 알림은 없음
+        self.assertEqual([m for m in notifier.msgs if "반영 대기" in m], [])
+
+    # 주문을 보내기 전에 등록 — 응답을 못 받아도 수량·손절가를 알고 체결을 찾게
+    async def testregistration(self):
+        entry_module.verdict = buysig(settings.buy_score_threshold + 10)
+        pos = PositionStub()
+        seen: list[tuple] = []
+
+        class ProbeStub(BrokerStub):
+            async def purchase(self, code: str, qty: int) -> dict:
+                seen.append((pos.buying.get(code, {}).get("qty"), pos.pending_stops.get(code)))
+                return await super().purchase(code, qty)
+
+        await EntryEngine(ProbeStub(), pos, JournalStub(), NotifierStub(), {}).ent("005930", 10_000)
+        self.assertEqual(seen, [(10, 900)])
+
+    # 일부만 체결 — 보이는 만큼 추적하고 나머지는 대기 유지, 거래 기록이 실패해도 같음
+    async def testpartfill(self):
+        entry_module.verdict = buysig(settings.buy_score_threshold + 10)
+        for journal in (JournalStub(), FullStub()):
+            with self.subTest(journal=type(journal).__name__):
+                pos = PositionStub(pos_result={"name": "삼성", "qty": 4, "avg_price": 1000})
+                notifier = NotifierStub()
+                e = EntryEngine(BrokerStub(), pos, journal, notifier, {})
+                with self.assertLogs("service.trading.entryengine") if isinstance(journal, FullStub) else contextlib.nullcontext():
+                    await e.ent("005930", 10_000)
+                self.assertEqual((pos.bought["005930"]["qty"], pos.bought["005930"]["stop_price"]), (4, 900))
+                self.assertEqual(pos.buying["005930"]["qty"], 6)
+                self.assertEqual((pos.pending_buys, pos.pending_stops), ({"005930"}, {"005930": 900}))
+                self.assertFalse(any("결과 불명" in m for m in notifier.msgs))
 
     # 임계 미달 → 주문 없음
     async def testlowscore(self):
@@ -164,10 +198,12 @@ class EntryEngineTest(unittest.IsolatedAsyncioTestCase):
         entry_module.verdict = buysig(settings.buy_score_threshold + 10)
         pos = PositionStub(pos_result=None)
         broker = BrokerStub()
-        e = EntryEngine(broker, pos, JournalStub(), NotifierStub(), {})
+        notifier = NotifierStub()
+        e = EntryEngine(broker, pos, JournalStub(), notifier, {})
         await e.ent("005930", 10_000)
         self.assertIn("005930", pos.pending_buys)
         self.assertEqual(pos.pending_stops.get("005930"), 900)
+        self.assertEqual(len([m for m in notifier.msgs if "반영 대기" in m]), 1)
 
     # 주문 응답 예외(시간 초과·5xx)는 결과 불명 → pending·손절가 유지 + 경보, 같은 종목 재매수 안 함
     # pending을 풀면 체결된 주식이 손절·장마감 청산 밖에 남고 다음 sweep이 또 삼
@@ -182,6 +218,8 @@ class EntryEngineTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("005930", pos.pending_buys)
         self.assertEqual(pos.pending_stops.get("005930"), 900)
         self.assertTrue(any("결과 불명" in m and "삼성(005930)" in m for m in notifier.msgs))
+        # 체결 확인이 이어서 봄 — 이미 알렸으니 늦었다는 경보는 다시 보내지 않게 표시
+        self.assertEqual((pos.buying["005930"]["qty"], pos.buying["005930"].get("late")), (10, 10))
         await e.ent("005930", 10_000)
         self.assertEqual(broker.buys, [("005930", 10)])
 
@@ -236,6 +274,7 @@ class EntryEngineTest(unittest.IsolatedAsyncioTestCase):
             await e.ent("005930", 10_000)
         self.assertNotIn("005930", pos.pending_buys)
         self.assertNotIn("005930", pos.pending_stops)
+        self.assertEqual(pos.buying, {})
         self.assertFalse(any("결과 불명" in m for m in notifier.msgs))
 
     # 결과 불명 경보 전송이 실패해도 예외가 sweep으로 새지 않고 pending은 유지 — 새면 루프(손절 포함)가 재시작
@@ -246,12 +285,24 @@ class EntryEngineTest(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("service.trading.entryengine", level="ERROR"):
             await e.ent("005930", 10_000)
         self.assertIn("005930", pos.pending_buys)
+        # 못 알린 주문은 표시하지 않음 — 체결 확인이 대신 경보
+        self.assertNotIn("late", pos.buying["005930"])
 
     # 보유 중 종목 재진입 차단
     async def testheld(self):
         entry_module.verdict = buysig(settings.buy_score_threshold + 10)
         pos = PositionStub()
         pos.bought["005930"] = {"qty": 1}
+        broker = BrokerStub()
+        e = EntryEngine(broker, pos, JournalStub(), NotifierStub(), {})
+        await e.ent("005930", 10_000)
+        self.assertEqual(broker.buys, [])
+
+    # 매도 체결 대기 중 재진입 차단 — 접수만 된 매도를 끝난 것으로 보고 되사면 같은 종목의 매수·매도가 겹침
+    async def testselling(self):
+        entry_module.verdict = buysig(settings.buy_score_threshold + 10)
+        pos = PositionStub()
+        pos.selling["005930"] = {"qty": 1, "sent": 0}
         broker = BrokerStub()
         e = EntryEngine(broker, pos, JournalStub(), NotifierStub(), {})
         await e.ent("005930", 10_000)
@@ -267,6 +318,29 @@ class EntryEngineTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await e.gate())
         self.assertFalse(await e.gate())
         self.assertEqual(len(notifier.msgs), 1)
+
+    # 알림 급 — 국면·매수 알림은 일반, 결과를 모르는 매수만 긴급 (머리말이 어긋나면 손절 경보와 같은 급으로 나감)
+    async def testurgency(self):
+        entry_module.verdict = buysig(settings.buy_score_threshold + 10)
+        entry_module.mktregime = lambda _idx: {
+            "state": "risk_off", "reason": "지수 급락", "allow_new_buys": False,
+        }
+        flags: list[bool] = []
+
+        async def notice(_text: str, urgent: bool = False) -> None:
+            flags.append(urgent)
+
+        with mock.patch.object(notifier_module, "notice", notice):
+            for broker, want in (
+                (BrokerStub(indices=[]), [False] * 4),
+                (TimeoutStub(indices=[]), [False] * 3 + [True]),
+            ):
+                with self.subTest(broker=type(broker).__name__):
+                    flags.clear()
+                    e = EntryEngine(broker, PositionStub(), JournalStub(), Notifier(), {})
+                    await e.gate()
+                    await e.ent("005930", 10_000)
+                    self.assertEqual(flags, want)
 
     # gate — 지수 조회 실패 시 차단 + unknown 경보 (fail-closed) — 허용하면 시장을 못 본 채 매수
     async def testgatefault(self):

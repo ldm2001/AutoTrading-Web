@@ -73,6 +73,9 @@ class Trade:
             )
             resp.raise_for_status()
             data = resp.json()
+            # 업무 오류는 HTTP 200으로도 옴 — 빈 잔고로 읽으면 매도가 전부 체결된 것으로 보임
+            if str(data.get("rt_cd", "0")) != "0":
+                raise RuntimeError(f"KIS holdings error: {data.get('msg_cd')} {data.get('msg1')}")
             items: dict[str, dict] = {}
             for row in data["output1"]:
                 if int(row["hldg_qty"]) > 0:
@@ -80,6 +83,8 @@ class Trade:
                         "code": row["pdno"],
                         "name": row["prdt_name"],
                         "qty": int(row["hldg_qty"]),
+                        # 주문가능수량(보유 − 걸린 매도 주문) — 응답에 없으면 모름(None)
+                        "sellable": int(row["ord_psbl_qty"]) if row.get("ord_psbl_qty") else None,
                         "avg_price": int(float(row.get("pchs_avg_pric", "0"))),
                         "current_price": int(row.get("prpr", "0")),
                         "eval_amount": int(row.get("evlu_amt", "0")),

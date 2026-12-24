@@ -21,8 +21,8 @@ class TradeJournal:
     def recovery(self) -> None:
         self.logs = traderows()
 
-    # 거래 1건 기록 — 로그/파일/영속/알림/이벤트
-    async def rec(self, code: str, name: str, kind: str, qty: int, price: int, ok: bool) -> None:
+    # 거래 1건 기록 — 로그/파일/영속/알림/이벤트 (note=알림에 붙일 사유, quiet=알림만 생략)
+    async def rec(self, code: str, name: str, kind: str, qty: int, price: int, ok: bool, note: str = "", quiet: bool = False) -> None:
         now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         entry = {
             "time": now,
@@ -37,7 +37,11 @@ class TradeJournal:
         self.logs.append(entry)
         traderec(entry)
         self.snap()
+        # 매도의 ok는 접수까지만 뜻함 — 체결은 RiskMonitor가 잔고로 확인
         action = "매수" if kind == "buy" else "매도"
-        await self.notifier.msg(f"[{action} {'성공' if ok else '실패'}] {name or code} {qty}주 @{price:,}")
+        done = "성공" if kind == "buy" else "접수"
+        if not quiet:
+            cost = f"@{price:,}" if price else "(현재가 모름)"
+            await self.notifier.msg(f"[{action} {done if ok else '실패'}] {name or code} {qty}주 {cost}{note}")
         if self.ontrade:
             await self.ontrade(entry)

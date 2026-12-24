@@ -1,18 +1,25 @@
 # Discord 웹훅 알림 — 비동기 큐 + 단일 소비 태스크 (주문 경로 비차단)
 import asyncio
 import datetime
+import itertools
 import logging
 import httpx
 from config import settings
 
 logger = logging.getLogger(__name__)
 
-# 큐 용량 — 초과 시 신규 메시지 드롭 (백프레셔)
+# 큐 용량 — 일반 알림은 여기서 드롭, 긴급 경보는 두 배까지 받음 (백프레셔)
 _MAXSIZE = 200
+# 일반 알림의 전송 시도 상한 — 긴급 경보는 나갈 때까지 붙듦
+_TRIES = 3
+# 전송 재시도 간격 상한(초) — 디스코드가 더 긴 대기를 불러도 이만큼만
+_HOLD = 30.0
 
 # 모듈 수준 AsyncClient — 커넥션 풀 재사용 (매 호출마다 생성/파괴 방지)
 _client: httpx.AsyncClient | None = None
-_queue: asyncio.Queue[str] | None = None
+# (0 긴급 | 1 일반, 들어온 순번, 본문) — 긴급부터, 같은 급은 순서대로
+_queue: asyncio.PriorityQueue[tuple[int, int, str]] | None = None
+_order = itertools.count()
 _task: asyncio.Task | None = None
 _dropped: int = 0
 
@@ -39,25 +46,36 @@ def backoff(resp: httpx.Response) -> float:
         return 1.0
 
 
-# 실제 웹훅 POST — 429 시 retry_after 만큼 1회 대기 후 재시도
-async def webhook(msg: str) -> None:
-    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    payload = {"content": f"[{now}] {msg}"}
-    client = pool()
-    resp = await client.post(settings.discord_webhook_url, json=payload)
-    if resp.status_code == 429:
-        await asyncio.sleep(backoff(resp))
-        await client.post(settings.discord_webhook_url, json=payload)
+# 웹훅 POST 1회 — 다시 보내면 될 실패(429·5xx·연결 오류)면 최소 대기 초, 끝났으면 None
+# 로그엔 상태 코드·오류 종류만 — 예외 원문엔 웹훅 주소가 들어 있을 수 있음
+async def webhook(msg: str) -> float | None:
+    try:
+        resp = await pool().post(settings.discord_webhook_url, json={"content": msg})
+    except httpx.HTTPError as e:
+        logger.warning("Discord send failed: %s", type(e).__name__)
+        return 1.0
+    if resp.status_code == 429 or resp.status_code >= 500:
+        logger.warning("Discord send failed: %s", resp.status_code)
+        return backoff(resp)
+    if not resp.is_success:
+        logger.error("Discord rejected message: %s", resp.status_code)
+    return None
 
 
-# 소비 태스크 — 큐에서 꺼내 순차 전송 (FIFO, 단일 소비자)
+# 소비 태스크 — 긴급 경보부터 하나씩 전송, 실패하면 간격을 늘려 다시 (단일 소비자)
 async def consumer() -> None:
     while True:
-        msg = await _queue.get()
+        rank, _, msg = await _queue.get()
         try:
-            await webhook(msg)
+            tries = 1
+            while (wait := await webhook(msg)) is not None:
+                if rank and tries >= _TRIES:
+                    logger.error("Discord message dropped after %s tries", tries)
+                    break
+                await asyncio.sleep(min(max(wait, 2 ** tries), _HOLD))
+                tries += 1
         except Exception as e:
-            logger.error("Discord send failed: %s", e)
+            logger.error("Discord send failed: %s", type(e).__name__)
         finally:
             _queue.task_done()
 
@@ -69,21 +87,22 @@ async def boot() -> None:
         return
     if _task is not None and not _task.done():
         return
-    _queue = asyncio.Queue(maxsize=_MAXSIZE)
+    _queue = asyncio.PriorityQueue()
     _dropped = 0
     _task = asyncio.create_task(consumer())
 
 
-# 메시지 enqueue — put_nowait만 수행해 즉시 반환 (큐 가득 시 드롭+카운트)
-async def notice(msg: str) -> None:
+# 메시지 enqueue — 즉시 반환 (큐 가득 시 드롭+카운트), 시각은 여기서 찍음 (밀려서 늦게 나가도 사건 시각이 보이게)
+async def notice(msg: str, urgent: bool = False) -> None:
     global _dropped
     if not settings.discord_webhook_url or _queue is None:
         return
-    try:
-        _queue.put_nowait(msg)
-    except asyncio.QueueFull:
+    if _queue.qsize() >= (_MAXSIZE * 2 if urgent else _MAXSIZE):
         _dropped += 1
         logger.warning("Discord queue full — message dropped (total=%s)", _dropped)
+        return
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    _queue.put_nowait((0 if urgent else 1, next(_order), f"[{now}] {msg}"))
 
 
 # 종료 — 5초 한도 drain → 소비 태스크 취소 → 클라이언트 정리

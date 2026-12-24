@@ -47,6 +47,33 @@ class TradeJournalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(events), 1)
         self.assertIn("매수 성공", notifier.msgs[0])
 
+    # 매도는 접수까지만 아는 시점의 기록 — '성공'은 체결로 읽히므로 '접수', 실패는 사유를 붙임
+    async def testselltext(self):
+        notifier = NotifierStub()
+        j = TradeJournal(notifier, lambda: None)
+        await j.rec("005930", "삼성전자", "sell", 2, 68000, True)
+        await j.rec("005930", "삼성전자", "sell", 2, 68000, False, " — 3회째, 거부")
+        await j.rec("005930", "삼성전자", "sell", 2, 0, True)
+        self.assertEqual(notifier.msgs, [
+            "[매도 접수] 삼성전자 2주 @68,000",
+            "[매도 실패] 삼성전자 2주 @68,000 — 3회째, 거부",
+            "[매도 접수] 삼성전자 2주 (현재가 모름)",
+        ])
+
+    # quiet — 되풀이되는 매도는 알림만 줄이고 기록·화면 갱신은 그대로
+    async def testquiet(self):
+        notifier = NotifierStub()
+        j = TradeJournal(notifier, lambda: None)
+        events: list[dict] = []
+
+        async def on(e: dict) -> None:
+            events.append(e)
+
+        j.ontrade = on
+        await j.rec("005930", "삼성전자", "sell", 2, 68000, True, quiet=True)
+        self.assertEqual(notifier.msgs, [])
+        self.assertEqual((len(j.logs), len(events)), (1, 1))
+
     # load — 파일에서 오늘 내역 복원
     async def testrecovery(self):
         journal_module.traderows = lambda: [{"x": 1}]

@@ -89,6 +89,26 @@ class BotSupervisorTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("005930", alert)
         self.assertFalse(any("재시작" in m for m in captured))
 
+    # 비정상 정지 경보에 체결 대기 종목도 포함 — 빠지면 손절 주문이 걸린 채 멈춘 종목을 알 수 없음
+    async def testselling(self):
+        settings.bot_restart_on_crash = False
+        bot = botrig()
+        bot.positions.selling = {"000660": {"name": "하이닉스", "qty": 1, "avg_price": 70000, "sent": 0}}
+        captured: list[str] = []
+
+        async def cap(text: str) -> None:
+            captured.append(text)
+
+        async def boom() -> None:
+            raise RuntimeError("disconnect")
+
+        bot.msg = cap
+        bot.loop = boom
+        await bot.supervisor()
+
+        alert = next(m for m in captured if "[봇 비정상 정지]" in m)
+        self.assertIn("하이닉스(000660) 매도 체결 미확인", alert)
+
     # T10 — restart on + 장중: 백오프 재시작 3회 후 4회째 포기 (재대조 동반)
     async def testt10(self):
         settings.bot_restart_on_crash = True

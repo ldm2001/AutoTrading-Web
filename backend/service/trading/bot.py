@@ -22,6 +22,10 @@ logger = logging.getLogger(__name__)
 _BACKOFF = (30, 120, 600)
 # 장마감 청산 잔여 재시도 간격 (초) — 15:15~15:20 창에서 최대 5회
 _EOD_RETRY = 60
+# 매수가 덜 들어온 종목이 있을 때의 장마감 재확인 간격 (초) — 잔고 캐시(10초)보다 길어야 새 잔고를 봄
+_EOD_POLL = 12
+# 15:20 뒤 접수된 매도의 체결 확인을 기다리는 최대 시간(초)
+_CONFIRM = 60
 # 예측 프리워밍 실패 후 재시도 간격 (초) — 루프가 5초마다 돌아도 같은 경고를 쏟아내지 않음
 _WARM_RETRY = 600
 # 정상 운전 기준 (초) — 루프가 이만큼 돈 뒤의 예외는 새 장애로 보고 재시작 횟수를 처음부터 (하루 누적 4번째 예외에 그날 매매가 멈추지 않게)
@@ -264,18 +268,21 @@ class Bot:
             self._warm_next = now + datetime.timedelta(seconds=_WARM_RETRY)
             logger.warning("Prediction pre-warm failed: %s", e)
 
-    # 장중 잔고 점검 — 추적 수량·평단을 잔고에 맞추고(분할·지연 체결), 새로 생긴 미추적 보유는 1회 경보, 실패는 로그만 (루프 계속)
-    async def checkup(self) -> None:
+    # 장중 잔고 점검 — 추적 수량·평단을 잔고에 맞추고(분할·지연 체결), 새로 생긴 미추적 보유는 1회 경보, 실패는 로그만 (루프 계속, False)
+    async def checkup(self) -> bool:
         try:
             items, _ = await self.broker.holdings()
             self.positions.recon(items)
-            fresh = {c: i for c, i in items.items() if c not in self.bought and c not in self.pendbuys and c not in self._strays}
+            known = self.positions.slots() | set(self._strays)
+            fresh = {c: i for c, i in items.items() if c not in known}
             if fresh:
                 names = ", ".join(f"{i.get('name') or self.names.get(c, c)}({c}) {i.get('qty', 0)}주" for c, i in fresh.items())
                 await self.msg(f"[잔고 대조] 봇 미추적 보유 {len(fresh)}종목 — {names} (손절/익절/장마감 청산 제외, 수동 확인 필요)")
                 self._strays.update(fresh)
+            return True
         except Exception as e:
             logger.warning("Holdings checkup failed: %s", e)
+            return False
 
     # 장중 여부 (개장일 09:05~15:15, 한국 시각)
     def hours(self) -> bool:
@@ -305,9 +312,9 @@ class Bot:
             buy_amount = total_cash * settings.buy_percent
             for sym in self.scan():
                 # 대기 매수(결과 불명 포함)도 한도에 셈 — 체결됐을 수 있어 bought만 세면 한도를 넘겨 삼
-                if len(set(self.bought) | self.pendbuys) >= settings.target_buy_count:
+                if len(self.positions.slots()) >= settings.target_buy_count:
                     break
-                if sym in self.bought or sym in self.pendbuys:
+                if sym in self.positions.slots():
                     continue
                 await self.ent(sym, buy_amount)
                 await asyncio.sleep(1)
@@ -315,17 +322,21 @@ class Bot:
             logger.warning("Buy scan failed: %s", e)
             await self.alarm(f"[매수 스캔 건너뜀] {errkind(e)} — 손절 감시는 계속, 다음 5분 스캔에서 다시 시도")
 
-    # 장마감 청산 1회 시도 — 예외는 경보 후 False (루프로 전파되면 15:15 이후라 재시작 없이 종료), 잔여 없으면 True
+    # 다음 장마감 청산까지의 간격(초) — 매수가 덜 들어왔으면 짧게 (60초를 기다리면 15:19대 마지막 회차 뒤에 들어온 몫을 못 팖)
+    def pace(self) -> int:
+        return _EOD_POLL if self.positions.buying else _EOD_RETRY
+
+    # 장마감 청산 1회 시도 — 예외는 경보 후 False (루프로 전파되면 15:15 이후라 재시작 없이 종료), 체결까지 확인돼 남은 종목이 없으면 True
     async def eod(self) -> bool:
         try:
             await self.sellpos()
         except Exception as e:
             logger.exception("EOD liquidation failed")
-            await self.alarm(f"[장마감 청산 오류] {errkind(e)} — {_EOD_RETRY}초 후 재시도")
+            await self.alarm(f"[장마감 청산 오류] {errkind(e)} — {self.pace()}초 후 재시도")
             return False
-        return not (self.bought or self.pendbuys)
+        return not self.positions.slots()
 
-    # 장마감 청산 + 종료 판정 — 15:15~15:20 잔여 있으면 재시도, 15:20 이후 잔여 경보 후 True (루프 종료)
+    # 장마감 청산 + 종료 판정 — 15:15~15:20 잔여 있으면 재시도, 15:20 이후 체결을 확인하고 잔여 경보 후 True (루프 종료)
     # 알림은 전부 alarm — 전송 예외가 루프로 번지면 15:15 이후라 재시작 없이 청산 전에 끝나 보유째 오버나이트
     async def closeout(self, now: datetime.datetime) -> bool:
         t_sell = now.replace(hour=15, minute=15, second=0, microsecond=0)
@@ -334,15 +345,25 @@ class Bot:
             if self._sell_next is None or now >= self._sell_next:
                 if self._sell_next is None:
                     await self.alarm("[장마감] 보유 종목 일괄 매도")
-                self._sell_next = now + datetime.timedelta(seconds=_EOD_RETRY)
                 self._soldout = await self.eod()
+                self._sell_next = now + datetime.timedelta(seconds=self.pace())
         if now > t_exit:
-            left = [
-                f"{self.bought.get(c, {}).get('name') or self.names.get(c, c)}({c})"
-                for c in sorted(set(self.bought) | self.pendbuys)
-            ]
-            if left:
-                await self.alarm(f"[장마감 청산 미완료] {', '.join(left)} — 오버나이트 보유, 수동 확인 필요")
+            await self.risks.settlement()
+            slots = self.positions.slots()
+            # 접수된 매도만 남았으면 체결 확인을 잠시 더 기다림 — 바로 끝내면 팔린 종목도 미완료로 알림 (못 판 보유가 있으면 바로 경보)
+            if slots and slots == set(self.positions.selling) and now < t_exit + datetime.timedelta(seconds=_CONFIRM):
+                return False
+            held = set(self.positions.bought) | set(self.positions.selling)
+            if held:
+                left = ", ".join(self.positions.label(c) for c in sorted(held))
+                await self.alarm(f"[장마감 청산 미완료] {left} — 오버나이트 보유, 수동 확인 필요")
+            # 매수만 덜 확인된 종목 — 이미 다 팔았는데 수량을 가려내지 못했을 수도 있어 보유라고 하지 않음
+            if slots - held:
+                left = ", ".join(self.positions.title(c) for c in sorted(slots - held))
+                await self.alarm(f"[장마감 매수 미확인] {left} — 마지막으로 본 잔고엔 없음, 남은 매수 주문이 장 마감(15:30) 때 체결될 수 있어 수동 확인 필요")
+            # 장부와 상관없이 잔고를 마지막으로 한 번 더 대조 — 놓친 체결이 조용히 다음 날로 넘어가지 않게
+            if not await self.checkup():
+                await self.alarm("[장마감 잔고 확인 실패] 남은 보유가 있는지 확인하지 못함 — 수동 확인 필요")
             await self.alarm("프로그램을 종료합니다.")
             return True
         return False
@@ -363,7 +384,7 @@ class Bot:
                     # 오래 정상으로 돈 회차의 예외는 직전 장애와 별개 — 기동 이후가 아니라 이번 회차 시간으로 잼 (곧바로 거듭 죽으면 그대로 포기)
                     if clock() - began >= datetime.timedelta(seconds=_STEADY):
                         attempts = 0
-                    held = ", ".join(f"{v.get('name', k)}({k})" for k, v in self.bought.items()) or "없음"
+                    held = ", ".join(self.positions.label(c) for c in sorted(self.positions.slots())) or "없음"
                     logger.exception("Bot crashed")
                     # 경보 전송 예외가 새면 재시작도 crashed 표시도 없이 끝나 정상 정지처럼 보임 — 전부 alarm
                     await self.alarm(f"[봇 비정상 정지] {errkind(e)} — 보유: {held}")

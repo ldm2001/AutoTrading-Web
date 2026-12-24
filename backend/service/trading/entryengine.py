@@ -98,11 +98,10 @@ class EntryEngine:
 
     # 멀티팩터 매수 판단
     async def ent(self, sym: str, buy_amount: float) -> None:
-        if sym in self.positions.bought or sym in self.positions.pending_buys:
+        if sym in self.positions.slots():
             return
-        keep_pending = False
-        # 주문을 보낸 뒤 결과가 확정되지 않은 상태 — 이때 난 예외는 접수·체결됐을 수 있음
-        unsure = False
+        # 주문이 나갔거나 나갔을 수 있음 — 이때 난 예외는 접수·체결됐을 수 있음
+        placed = False
         self.positions.pending_buys.add(sym)
         try:
             # 예측 데이터 — 캐시만 사용 (예측을 기다리지 않음), 없으면 뒤에서 만들기 시작하고 이번 평가는 예측 없이
@@ -143,37 +142,33 @@ class EntryEngine:
             if sp:
                 await self.notifier.msg(f"  → 구조적 손절가: {sp:,.0f}원")
 
-            unsure = True
+            # 보내기 전에 등록 — 응답을 못 받거나 늦게·나눠 체결돼도 체결 확인(settlement)이 손절 감시에 넣음
+            self.positions.order(sym, qty, sp)
+            placed = True
             order = await self.broker.purchase(sym, qty)
-            # 거부가 확정되면 결과 불명 아님
-            unsure = bool(order["success"])
+            # 거부가 확정되면 나가지 않은 주문
+            placed = bool(order["success"])
             self.receipt(eval_id, sym, qty, order)
             name = self.names.get(sym, sym)
             if order["success"]:
                 # walk-forward: 매수 진입 시점의 평가 결과 누적
                 wfin(sym, result, qty)
-                pos = await self.positions.pos(sym, sp)
-                if not pos:
-                    keep_pending = True
-                    if sp is not None:
-                        self.positions.pending_stops[sym] = sp
+                if not await self.positions.pos(sym):
                     await self.notifier.msg(f"[매수 접수] {name}({sym}) 체결 잔고 반영 대기")
             await self.journal.rec(sym, name, "buy", qty, cp, order["success"])
 
         except Exception as e:
             logger.error(f"Buy check error ({sym}): {e}")
-            # 주문 응답 예외(시간 초과·5xx)·접수 직후 잔고 확인 실패 — 체결됐을 수 있으니 대기 매수로 남겨 다음 sweep·장마감 청산이 잔고와 대조, 재매수 안 함
-            if unsure and sym not in self.positions.bought:
-                keep_pending = True
-                if sp is not None:
-                    self.positions.pending_stops[sym] = sp
+            # 주문 응답 예외(시간 초과·5xx)·접수 직후 잔고 확인 실패 — 체결됐을 수 있으니 대기 매수로 남겨 체결 확인이 잔고와 대조, 재매수 안 함
+            if placed and sym not in self.positions.bought:
                 try:
                     await self.notifier.msg(
                         f"[매수 결과 불명] {self.names.get(sym, sym)}({sym}) {qty}주 — {errkind(e)} · 잔고 확인 전까지 재매수 안 함"
                     )
+                    # 알렸으니 늦었다는 경보는 되풀이하지 않음 — 다 들어오면 확인 알림
+                    self.positions.buying[sym]["late"] = qty
                 except Exception as alert_err:
                     logger.error(f"Buy alert failed ({sym}): {alert_err}")
         finally:
-            if not keep_pending:
-                self.positions.pending_buys.discard(sym)
-                self.positions.pending_stops.pop(sym, None)
+            if not placed:
+                self.positions.clearance(sym)
